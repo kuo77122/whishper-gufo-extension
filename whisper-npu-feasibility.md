@@ -749,3 +749,30 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_context
 重新建置後，warm switch＋直接打包在 JFK 第 0／20 層的 P50／P95 分別為 **25.84／26.18 ms**、**26.35／26.95 ms**；同輪 CPU attention 為 **22.75／23.76 ms**、**22.92／24.32 ms**（每組 20 次）。逐層餵入前一層的 FP32 參考輸出，32 個探針有 **29 個通過**；第 27／29／30 層仍為 **1.177%／1.121%／1.136%**。這三層把區塊內權重也換成向量多項式後降到 **0.301–0.338%**，但單算 attention 就要 **39.66–40.03 ms P50**，不採用。這是獨立逐層對照，沒量跨層誤差累積或 FLEURS；不調降 1% 門檻、不更動轉錄後端。
 
 重跑：用前節命令重建映像與切換交易。`encoder_context` 可在 `WARM_SWITCH_DIR` 後加一個輸出路徑，保存 Gufo 投影後的 FP32 QKV（`[1500,3840]`）；接著用 `npu_encoder_attention QKV_DUMP DESIGN_DIR 20` 單量 attention。測第 n 層時，將 `prepare_encoder_fixture.py --layers 32` 產生的第 n−1 層 `y.f32` 作為第 n 層的 `x.f32`。本機記錄在 `warm-encoder/corrected-*.log` 和 `warm-encoder/polynomial-all-layer_*.log`。
+
+### MLIR-AIR：用 cascade 平行化 key 維度
+
+以 [MLIR-AIR `4dbd31a` 的 `attn_npu2_seqfirst.py`](https://github.com/Xilinx/mlir-air/blob/4dbd31a/programming_examples/flash_attention/kernel_fusion_based/attn_npu2_seqfirst.py) 重建八欄映像，C++ 探針用 Gufo `Program` 派送。不載入 FastFlowLM 或 Triton。每欄由四個 cascade stage 分攤 key 區塊，再在 NPU 內合併局部 softmax 狀態。先用第 0 層的 1,500 列 QKV 加上前 36 列的副本，實測 1,536 個有效位置：P50／P95 **3.80／4.19 ms**，相對 L2 **0.824%**。
+
+同機依序量兩輪，每輪每組 20 次、JFK 第 0 層同一份 Gufo BFP 投影結果。以下為 1,500 個有效位置；三組總時間都包含打包、同步、派送與轉回 FP32，不含投影、模型載入或 HTTP：
+
+| NPU attention | 第一輪 P50／P95（ms） | 第二輪 P50／P95（ms） | 相對 L2 |
+| --- | ---: | ---: | ---: |
+| MLIR-AIR cascade，BFP16 矩陣乘法 | 3.71／4.17 | 3.66／4.20 | 0.858% |
+| FastFlowLM 隨附 AMD 核心 | 4.60／4.88 | 4.46／5.01 | 0.363% |
+| 自製融合核心（修正重縮放與 V 殘差） | 22.80／23.14 | 22.64／23.01 | 0.221% |
+
+Cascade 比 AMD 核心少 **18–19% P50 延遲**，比自製版快 **6.1–6.2×**。遮罩以零 Q/K、零有效 V、補齊 V 設為 32 驗證：有遮罩的輸出為零；用同一測例派送無遮罩映像會失敗，確認不是靠補零掩蓋錯誤。
+
+**速度過關，精度未過。** 換用第 20／27／29／30 層的固定 QKV，cascade BFP16 對 CPU 的相對 L2 是 **2.098／3.132／2.701／2.707%**；只關閉 BFP16 矩陣乘法，仍有 **2.022–3.058%**，且 P50 升至 **15.05–15.13 ms**。AMD 核心在同四層是 **1.462–1.959%**，也超過我們的 1% 門檻。現有證據不足以把 cascade 的誤差只歸咎於矩陣量化；下一個對照應固定 BFP16 矩陣路徑，逐項提高軟最大值、局部輸出累加及跨核心合併的精度。先不接進轉錄後端。
+
+重跑使用匹配 `4dbd31a` 的 MLIR-AIR wheel、MLIR-AIE `1.5.1.dev94+g8433b9a` 和 Peano `23.0.0.2026122801+124df958`。設定 `PEANO_INSTALL_DIR`、`MLIR_AIE_INSTALL_DIR`，並將工具環境和 `xclbinutil` 加到 `PATH`：
+
+```sh
+python bench/build_encoder_cascade.py "$MLIR_AIR_SOURCE" "$CASCADE_DESIGNS" --valid-keys 1500
+cmake --build "$BENCH_BUILD" --target encoder_cascade
+sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_cascade" \
+  "$QKV_DUMP" "$CASCADE_DESIGNS" 1500 20
+```
+
+無遮罩版將建置及執行參數都改為 `1536`；BF16 對照建置時加 `--bf16`，另存到不同目錄。原始量測在本機 `air-cascade/final-*.log`。
