@@ -3,13 +3,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace whisper_turbo {
-class Decoder;
 class Tokenizer;
 
 class DecodePolicy {
@@ -28,9 +28,10 @@ class DecodePolicy {
   };
 
   DecodePolicy(const Tokenizer& tokenizer, const std::filesystem::path& generation_config);
+  using Step = std::function<std::span<const float>(std::uint32_t)>;
   // The caller prepares the decoder for each window. Segment times are in
   // 10 ms mel frames relative to this window; zero timed_frames is text-only.
-  Result Run(Decoder& decoder, std::string_view language, std::string_view context,
+  Result Run(const Step& step, std::string_view language, std::string_view context,
              std::size_t max_tokens, std::size_t timed_frames = 0,
              const std::function<bool()>& cancelled = {}) const;
 

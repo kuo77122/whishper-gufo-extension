@@ -13,7 +13,7 @@ set(_whisper_hip_source)
 set(_whisper_hip_link)
 if(TARGET gufo_ext_hip)
   set(_whisper_hip_source src/whisper_hip_decoder.hip)
-  set(_whisper_hip_link gufo_ext_hip)
+  set(_whisper_hip_link gufo_ext_hip roc::hipblaslt)
 endif()
 
 gufo_extension_target(

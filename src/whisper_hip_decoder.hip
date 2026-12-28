@@ -1,10 +1,11 @@
 #include "whisper_hip_decoder.hpp"
 
-#include "hip_decode_core.hpp"
+#include "hip_encoder_core.hpp"
 #include "whisper_weights.hpp"
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <string_view>
 
 namespace whisper_turbo {
@@ -51,12 +52,49 @@ struct WeightsSource {
 };
 }  // namespace
 
+struct GpuPrefill {
+  explicit GpuPrefill(Weights& w) : encoder(w) {
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+      const auto prefix = "model.decoder.layers." + std::to_string(i) + ".encoder_attn.";
+      weights[i] = std::make_unique<Device<std::uint16_t>>(kCrossWidth * W);
+      upload(*weights[i], Join(w, prefix, "kv"));
+      bias[i] = std::make_unique<Device<float>>(W);
+      bias[i]->load(w.Read(prefix + "v_proj.bias", {W}).data(), W);
+    }
+  }
+  void Encode(std::span<const float> window, hipStream_t stream) {
+    encoder.Encode(window, gemm, stream);
+    check(hipStreamSynchronize(stream));
+  }
+  void Prepare(ResidentDecoder& decoder) {
+    const auto stream = decoder.queue.stream;
+    as_bf16<<<grid(R*W),256,0,stream>>>(encoder.Output(), input.ptr, R*W);
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+      auto* cache = decoder.layers[i]->cross.ptr;
+      gemm.Run(weights[i]->ptr, input.ptr, cache, R, kCrossWidth, W, stream);
+      cross_bias<<<grid(R*W),256,0,stream>>>(cache, bias[i]->ptr);
+    }
+    check(hipGetLastError());
+    check(hipStreamSynchronize(stream));
+  }
+
+  ResidentEncoder encoder;
+  Bf16Gemm gemm;
+  std::array<std::unique_ptr<Device<std::uint16_t>>, 4> weights;
+  std::array<std::unique_ptr<Device<float>>, 4> bias;
+  Device<std::uint16_t> input{R*W};
+};
+
 struct HipDecoder::Impl {
-  Impl(gufo::npu::Device& npu, Weights& model)
+  Impl(gufo::npu::Device* npu, Weights& model)
       : weights(model), gpu(WeightsSource{weights, "model.decoder."}),
-        prefill(gufo::npu::BfpGemm::Open(npu, gufo::npu::FindDesign("bfpgemm"), std::size_t{32} << 20)),
-        positions(weights.Read("model.decoder.embed_positions.weight", {MAX_POS, W})),
-        cross(std::make_unique_for_overwrite<float[]>(CROSS * kCrossWidth)), logits(VOCAB) {
+        positions(weights.Read("model.decoder.embed_positions.weight", {MAX_POS, W})), logits(VOCAB) {
+    if (npu) {
+      prefill.emplace(gufo::npu::BfpGemm::Open(*npu, gufo::npu::FindDesign("bfpgemm"), std::size_t{32} << 20));
+      cross = std::make_unique_for_overwrite<float[]>(CROSS * kCrossWidth);
+    } else {
+      resident = std::make_unique<GpuPrefill>(weights);
+    }
     hipDeviceProp_t props{};
     int ordinal;
     check(hipGetDevice(&ordinal));
@@ -65,14 +103,17 @@ struct HipDecoder::Impl {
     for (int i = 0; i < static_cast<int>(ids.size()); ++i) {
       const auto prefix = "model.decoder.layers." + std::to_string(i) + ".";
       gpu.LoadLayer(i, WeightsSource{weights, prefix});
-      ids[i] = prefill.Upload(kCrossWidth, W, Join(weights, prefix + "encoder_attn.", "kv"));
-      value_bias[i] = weights.Read(prefix + "encoder_attn.v_proj.bias", {W});
+      if (prefill) {
+        ids[i] = prefill->Upload(kCrossWidth, W, Join(weights, prefix + "encoder_attn.", "kv"));
+        value_bias[i] = weights.Read(prefix + "encoder_attn.v_proj.bias", {W});
+      }
     }
   }
 
   Weights& weights;
   ResidentDecoder gpu;
-  gufo::npu::BfpGemm prefill;
+  std::optional<gufo::npu::BfpGemm> prefill;
+  std::unique_ptr<GpuPrefill> resident;
   std::vector<float> positions;
   std::unique_ptr<float[]> cross;
   std::vector<float> logits;
@@ -84,16 +125,18 @@ struct HipDecoder::Impl {
 };
 
 HipDecoder::HipDecoder(gufo::npu::Device& device, Weights& weights)
-    : impl_(std::make_unique<Impl>(device, weights)) {}
+    : impl_(std::make_unique<Impl>(&device, weights)) {}
+HipDecoder::HipDecoder(Weights& weights) : impl_(std::make_unique<Impl>(nullptr, weights)) {}
 HipDecoder::~HipDecoder() = default;
 
 void HipDecoder::Prepare(std::span<const float> encoder) {
   auto& d = *impl_;
   d.position = MAX_POS;
+  if (!d.prefill) throw std::logic_error("Whisper HIP encoder output is GPU-resident");
   if (encoder.size() != CROSS * W)
     throw std::invalid_argument("Whisper decoder requires normalized [1500,1280] encoder output");
   for (int layer = 0; layer < static_cast<int>(d.ids.size()); ++layer) {
-    d.prefill.Run(d.ids[layer], encoder.data(), CROSS, d.cross.get());
+    d.prefill->Run(d.ids[layer], encoder.data(), CROSS, d.cross.get());
     gufo::npu::host::ParallelFor(CROSS, 32, [&](std::size_t first, std::size_t last) {
       for (auto row = first; row < last; ++row) {
         auto* value = d.cross.get() + row * kCrossWidth + W;
@@ -102,6 +145,20 @@ void HipDecoder::Prepare(std::span<const float> encoder) {
     });
     d.gpu.SetCross(layer, {d.cross.get(), CROSS * kCrossWidth});
   }
+  d.position = 0;
+}
+
+void HipDecoder::Encode(std::span<const float> window) {
+  auto& d = *impl_;
+  d.position = MAX_POS;
+  if (!d.resident) throw std::logic_error("Whisper HIP encoder was not selected");
+  d.resident->Encode(window, d.gpu.queue.stream);
+}
+
+void HipDecoder::PrepareResident() {
+  auto& d = *impl_;
+  if (!d.resident) throw std::logic_error("Whisper HIP encoder was not selected");
+  d.resident->Prepare(d.gpu);
   d.position = 0;
 }
 

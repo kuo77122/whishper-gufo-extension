@@ -62,7 +62,7 @@ DecodePolicy::DecodePolicy(const Tokenizer& tokenizer, const std::filesystem::pa
   }
 }
 
-DecodePolicy::Result DecodePolicy::Run(Decoder& decoder, std::string_view language,
+DecodePolicy::Result DecodePolicy::Run(const Step& step, std::string_view language,
                                        std::string_view context, std::size_t max_tokens,
                                        std::size_t timed_frames, const std::function<bool()>& cancelled) const {
   Result result;
@@ -78,17 +78,17 @@ DecodePolicy::Result DecodePolicy::Run(Decoder& decoder, std::string_view langua
   const auto prompt = tokenizer_.Encode(context);
   if (!prompt.empty()) {
     check();
-    decoder.Step(previous_);
+    step(previous_);
     ++used;
     const auto tail = std::span(prompt).last(std::min(prompt.size(), std::size_t(223)));
     for (const auto token : tail) {
       check();
-      decoder.Step(token);
+      step(token);
       ++used;
     }
   }
   check();
-  auto logits = decoder.Step(start_);
+  auto logits = step(start_);
   if (selected == languages_.end()) {
     selected = std::ranges::max_element(languages_, [&](const auto& a, const auto& b) {
       return logits[a.second] < logits[b.second];
@@ -99,12 +99,12 @@ DecodePolicy::Result DecodePolicy::Run(Decoder& decoder, std::string_view langua
   result.language = selected->first;
   for (const auto control : {selected->second, transcribe_}) {
     check();
-    logits = decoder.Step(control);
+    logits = step(control);
   }
   used += 3;
   if (!timed_frames) {
     check();
-    logits = decoder.Step(no_times_);
+    logits = step(no_times_);
     ++used;
   }
   const auto count = std::min(max_tokens, std::size_t(Decoder::kPositions) - used);
@@ -168,7 +168,7 @@ DecodePolicy::Result DecodePolicy::Run(Decoder& decoder, std::string_view langua
       }
     }
     result.tokens.push_back(id);
-    if (i + 1 < count) logits = decoder.Step(id);
+    if (i + 1 < count) logits = step(id);
   }
   result.advance_frames = timed_frames;
   if (timed_frames && !result.ended && committed != 0 && result.tokens.size() > committed) {

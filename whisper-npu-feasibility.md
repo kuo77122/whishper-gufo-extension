@@ -583,4 +583,22 @@ HIP 專用 64 維 head 的融合 attention 用 BF16 WMMA 連接 QK、線上 soft
 
 在 JFK 的穩定兩輪中，完整 HIP encoder 約 **152 ms**、cross-K/V 約 **1.7 ms**、含原生時間戳的 token 迴圈約 **72 ms**。另一次獨立 encoder 探針受負載波動，P50／P95 為 **191／305 ms**；最慢值不能忽略。該探針 encoder 輸出對固定 FP32 參考相對 L2 約 5.15%。JFK 的轉錄與其他路徑相同，跨 30 秒測例保住窗界附近的句子；部分短檔仍有窗尾文字差異。
 
-這是完整**推論**，不是同輪 HTTP 勝負，也未完成純 HIP 的雙語 FLEURS。要納入發行，必須把同一套核心接進 Gufo，再以同輪 HTTP 和相同品質門檻驗證。探針與結果保存在本機 `rocm-hip/{full-encoder.hip,full-encoder-kernels.hpp,full-whisper-set*.log}`。
+上述是完整**推論**，不是同輪 HTTP 勝負。探針與結果保存在本機 `rocm-hip/{full-encoder.hip,full-encoder-kernels.hpp,full-whisper-set*.log}`。
+
+### Gufo 純 HIP 同輪驗收
+
+HIP-enabled Gufo 可用實驗選項 `--whisper-hip`；它不需要 `--whisper-npu-designs`，不接受同時指定 NPU／CPU 路徑選項。`audio_encoder` 與 `text_decoder` 的 HTTP 執行證據均為 `gpu`，沒有 CPU fallback。音訊前端、tokenizer 和時間戳規則仍由既有 Gufo 擴充處理。
+
+在同場 A/B 的兩個熱機服務交替量測，固定英文、greedy 及原生時間戳，每個區塊各檔 10 次、不計暖機。下表是同輪 P50／P95（ms），不是前面的程序內探針。第二輪兩後端普遍變慢；沒有排除該輪，也未單獨證明是哪種外部負載造成。
+
+| 音檔 | 第一輪 HIP | 第一輪 Vulkan | 第二輪 HIP | 第二輪 Vulkan |
+| --- | ---: | ---: | ---: | ---: |
+| 3.0 秒 | 194／195 | 392／394 | 288／419 | 510／785 |
+| 6.4 秒 | 225／226 | 417／421 | 361／504 | 547／796 |
+| 11.0 秒 JFK | 228／229 | 425／426 | 361／377 | 552／563 |
+| 30.0 秒 | 397／398 | 737／739 | 723／755 | 976／1,015 |
+| 41.86 秒 | 671／673 | 847／853 | 1,214／1,748 | 1,116／1,599 |
+
+純 HIP 在兩組完整 FLEURS 門檻均通過：英文 350 筆 WER **6.781%**（FP32 參考 **6.794%**），華語 349 筆 CER **7.899%**（參考 **7.915%**），繁簡統一後兩者均 **7.795%**。每筆比對均驗證兩階段 GPU provenance；台灣華語三筆與前版相同，且 CLI 的兩句 JFK 跨窗測例都保留。
+
+第一輪五檔均領先，第二輪跨窗檔的 P50、P95 反而落後；不能把第一輪當成所有級距可重現的領先。維持實驗選項，不改預設。原始 HTTP 資料為本機 `rocm-hip/pure-hip-http/`，FLEURS 為 `fleurs/{en_us,cmn_hans_cn}/pure-hip-full.json`。

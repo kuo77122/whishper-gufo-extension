@@ -12,6 +12,10 @@
 #include "whisper_text.hpp"
 #include "whisper_weights.hpp"
 
+#ifdef ENGINE_ENABLE_HIP
+#include "whisper_hip_decoder.hpp"
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -67,22 +71,45 @@ bool Resolve(std::string_view root, std::string* error) {
   }
 }
 
+class NpuStages {
+ public:
+  NpuStages(Weights& weights, const fs::path& designs, bool cpu_attention, bool cpu_decoder, bool hip_decoder)
+      : device(gufo::npu::Device::Open()),
+        attention_plan((designs / "encoder_attn.xclbin").string(), designs / "encoder_attn.elf"),
+        attention(attention_plan), encoder(device, weights, [this](const float* qkv, float* out) {
+          attention.Run(qkv, out);
+        }), decoder(device, weights, designs, cpu_attention, cpu_decoder, hip_decoder) {}
+
+  gufo::npu::Device device;
+  whisper_bench::FusedAttentionPlan attention_plan;
+  whisper_bench::FusedAttention attention;
+  Encoder encoder;
+  Decoder decoder;
+};
+
 class Runner final : public ext::AsrRunner {
  public:
   Runner(const fs::path& root, const fs::path& npu, bool timestamps, bool cpu_attention,
-         bool cpu_decoder, bool hip_decoder)
+         bool cpu_decoder, bool hip_decoder, bool pure_hip)
       : timestamps_(timestamps), weights_(root / "model.safetensors"),
         tokenizer_(root / "vocab.json", root / "merges.txt"),
-        policy_(tokenizer_, root / "generation_config.json"), device_(gufo::npu::Device::Open()),
-        attention_plan_((npu / "encoder_attn.xclbin").string(), npu / "encoder_attn.elf"),
-        attention_(attention_plan_), encoder_(device_, weights_, [this](const float* qkv, float* out) {
-          attention_.Run(qkv, out);
-        }), decoder_(device_, weights_, npu, cpu_attention, cpu_decoder, hip_decoder) {}
+        policy_(tokenizer_, root / "generation_config.json") {
+#ifdef ENGINE_ENABLE_HIP
+    if (pure_hip) {
+      hip_ = std::make_unique<HipDecoder>(weights_);
+      return;
+    }
+#else
+    if (pure_hip) throw std::invalid_argument("Whisper HIP inference requires a HIP-enabled Gufo build");
+#endif
+    npu_ = std::make_unique<NpuStages>(weights_, npu, cpu_attention, cpu_decoder, hip_decoder);
+  }
 
   std::string ModelId() const override { return kModel; }
   std::string BackendName() const override {
-    if (decoder_.UsesHip()) return "native-xdna2+hip";
-    return decoder_.UsesCpuAttention() ? "native-xdna2+cpu" : "native-xdna2";
+    if (!npu_) return "native-hip";
+    if (npu_->decoder.UsesHip()) return "native-xdna2+hip";
+    return npu_->decoder.UsesCpuAttention() ? "native-xdna2+cpu" : "native-xdna2";
   }
   std::size_t MaximumNewTokens() const override { return Decoder::kPositions - 4; }
   std::uint64_t MaximumAudioSeconds() const override { return kMaxSeconds; }
@@ -146,6 +173,12 @@ class Runner final : public ext::AsrRunner {
       // Long recordings need model timestamp tokens to place the next
       // window even when the caller only asked for the transcript.
       const bool timed_decode = timestamps_ || mel.frames > Encoder::kFrames;
+      const DecodePolicy::Step step = [this](std::uint32_t token) {
+#ifdef ENGINE_ENABLE_HIP
+        if (hip_) return hip_->Step(token);
+#endif
+        return npu_->decoder.Step(token);
+      };
       for (std::size_t offset = 0; offset < mel.frames;) {
         if (cancelled()) return fail("Whisper transcription cancelled");
         const auto rows = std::min(mel.frames - offset, std::size_t(Encoder::kFrames));
@@ -153,11 +186,20 @@ class Runner final : public ext::AsrRunner {
         std::copy_n(mel.values.data() + offset * Encoder::kMelBins, values, window.data());
         std::fill(window.begin() + values, window.end(), 0.0f);
         phase = Clock::now();
-        const auto encoded = encoder_.Encode(window);
+        std::span<const float> encoded;
+#ifdef ENGINE_ENABLE_HIP
+        if (hip_) hip_->Encode(window);
+        else
+#endif
+          encoded = npu_->encoder.Encode(window);
         result->timings.audio_encoder_ms += Ms(phase);
         phase = Clock::now();
-        decoder_.Prepare(encoded);
-        auto decoded = policy_.Run(decoder_, result->language, request.context,
+#ifdef ENGINE_ENABLE_HIP
+        if (hip_) hip_->PrepareResident();
+        else
+#endif
+          npu_->decoder.Prepare(encoded);
+        auto decoded = policy_.Run(step, result->language, request.context,
                                    request.max_new_tokens, timed_decode ? rows : 0, cancelled);
         result->timings.text_decoder_ms += Ms(phase);
         result->language = decoded.language;
@@ -191,19 +233,7 @@ class Runner final : public ext::AsrRunner {
         if (request.on_text && !request.on_text(result->text)) return fail("Whisper transcription cancelled");
       }
       if (!result->segments.empty()) result->segment_timestamp_source = ext::TranscriptionTimestampSource::kNative;
-      if (result->chunks) {
-        const auto device = device_.name();
-        result->inference_provenance = ext::TranscriptionInferenceProvenance{
-            .source = "whisper_turbo",
-            .audio_encoder = {"gufo-bfpgemm+xrt-attention", "npu", device, true, false},
-            .text_decoder = {decoder_.UsesHip() ? "gufo-bfpgemm-prefill+hip-w8a32-decode"
-                              : decoder_.UsesCpuProjection() ? "gufo-bfpgemm-prefill+cpu-vnni-decode"
-                              : decoder_.UsesCpuAttention() ? "gufo-q8gemm+cpu-attention"
-                              : decoder_.UsesSharedContext() ? "gufo-q8gemm+aie-attention-shared"
-                                                             : "gufo-q8gemm+aie-attention",
-                             decoder_.UsesHip() ? "npu+gpu" : decoder_.UsesCpuAttention() ? "npu+cpu" : "npu",
-                             decoder_.UsesHip() ? device + " + " + decoder_.HipDeviceName() : device, true, false}};
-      }
+      if (result->chunks) result->inference_provenance = Provenance();
       result->decoded = result->text;
       result->timings.total_ms = Ms(start);
       return true;
@@ -216,16 +246,37 @@ class Runner final : public ext::AsrRunner {
   }
 
  private:
+  ext::TranscriptionInferenceProvenance Provenance() const {
+#ifdef ENGINE_ENABLE_HIP
+    if (hip_) {
+      const auto& name = hip_->DeviceName();
+      return {.source = "whisper_turbo",
+              .audio_encoder = {"hip-bf16-gemm+flash64", "gpu", name, true, false},
+              .text_decoder = {"hip-bf16-prefill+w8a32-decode", "gpu", name, true, false}};
+    }
+#endif
+    const auto device = npu_->device.name();
+    const auto& decoder = npu_->decoder;
+    return {.source = "whisper_turbo",
+            .audio_encoder = {"gufo-bfpgemm+xrt-attention", "npu", device, true, false},
+            .text_decoder = {decoder.UsesHip() ? "gufo-bfpgemm-prefill+hip-w8a32-decode"
+                              : decoder.UsesCpuProjection() ? "gufo-bfpgemm-prefill+cpu-vnni-decode"
+                              : decoder.UsesCpuAttention() ? "gufo-q8gemm+cpu-attention"
+                              : decoder.UsesSharedContext() ? "gufo-q8gemm+aie-attention-shared"
+                                                            : "gufo-q8gemm+aie-attention",
+                             decoder.UsesHip() ? "npu+gpu" : decoder.UsesCpuAttention() ? "npu+cpu" : "npu",
+                             decoder.UsesHip() ? device + " + " + decoder.HipDeviceName() : device, true, false}};
+  }
+
   bool timestamps_;
   std::timed_mutex mutex_;
   Weights weights_;
   Tokenizer tokenizer_;
   DecodePolicy policy_;
-  gufo::npu::Device device_;
-  whisper_bench::FusedAttentionPlan attention_plan_;
-  whisper_bench::FusedAttention attention_;
-  Encoder encoder_;
-  Decoder decoder_;
+  std::unique_ptr<NpuStages> npu_;
+#ifdef ENGINE_ENABLE_HIP
+  std::unique_ptr<HipDecoder> hip_;
+#endif
 };
 
 std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std::string* error) {
@@ -241,19 +292,25 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
     const bool cpu_attention = cpu_decoder || (cpu && *cpu);
     const auto* hip_option = ext::FindOption<bool>(options.provider_options, "--whisper-hip-decoder");
     const bool hip_decoder = hip_option && *hip_option;
+    const auto* pure_hip_option = ext::FindOption<bool>(options.provider_options, "--whisper-hip");
+    const bool pure_hip = pure_hip_option && *pure_hip_option;
+    if (pure_hip && (hip_decoder || cpu_attention || override_dir))
+      throw std::invalid_argument("--whisper-hip cannot be combined with the Whisper NPU or CPU options");
     if (hip_decoder && cpu_attention)
       throw std::invalid_argument("--whisper-hip-decoder cannot be combined with the Whisper CPU options");
 #ifndef ENGINE_ENABLE_HIP
-    if (hip_decoder)
-      throw std::invalid_argument("--whisper-hip-decoder requires a HIP-enabled Gufo build");
+    if (hip_decoder || pure_hip)
+      throw std::invalid_argument("Whisper HIP inference requires a HIP-enabled Gufo build");
 #endif
     const auto require = [&](const fs::path& path) {
       if (!fs::is_regular_file(dir / path))
         throw std::runtime_error("missing NPU asset " + (dir / path).string());
     };
-    require("encoder_attn.xclbin");
-    require("encoder_attn.elf");
-    if (!cpu_attention && !hip_decoder) {
+    if (!pure_hip) {
+      require("encoder_attn.xclbin");
+      require("encoder_attn.elf");
+    }
+    if (!pure_hip && !cpu_attention && !hip_decoder) {
       const bool shared = fs::is_regular_file(dir / "decoder_shared.xclbin");
       if (shared) {
         require("decoder_shared_dispatch.so");
@@ -267,7 +324,8 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
         require("self_attention_" + std::to_string(i) + ".insts");
     }
     const auto* timestamps = ext::FindOption<bool>(options.provider_options, "--whisper-timestamps");
-    return std::make_unique<Runner>(root, dir, timestamps && *timestamps, cpu_attention, cpu_decoder, hip_decoder);
+    return std::make_unique<Runner>(root, dir, timestamps && *timestamps, cpu_attention, cpu_decoder,
+                                    hip_decoder, pure_hip);
   } catch (const std::exception& e) {
     if (error) *error = e.what();
     return nullptr;
