@@ -27,6 +27,12 @@
     "commands": ["serve asr", "transcribe"],
     "providers": ["whisper-large-v3-turbo"],
     "help": "Generate model-native segment timestamps (default: text only)"
+  }, {
+    "name": "--whisper-cpu-attention",
+    "type": "boolean",
+    "commands": ["serve asr", "transcribe"],
+    "providers": ["whisper-large-v3-turbo"],
+    "help": "Run decoder attention on CPU; keep the encoder and decoder matrix projections on NPU"
   }],
   "models": [{
     "id": "whisper-large-v3-turbo",

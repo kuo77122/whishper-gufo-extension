@@ -18,6 +18,17 @@
 
 namespace whisper_bench {
 
+inline void CpuDecoderAttention(const float* q, const float* cache, std::size_t rows, float* out) {
+  constexpr int heads = 20, dim = 64, width = heads * dim, stride = 2 * width;
+  namespace host = gufo::npu::host;
+  const host::AttentionArgs args{q, width, cache, stride, cache + width, stride,
+                                 out, width, 1, heads, heads, dim, dim, 0.125f};
+  host::Attention(args, [rows](std::size_t, std::size_t* begin, std::size_t* end) {
+    *begin = 0;
+    *end = rows;
+  });
+}
+
 // One query and 20 heads. The compiled schedules cover 1–448 causal self
 // keys and one 1500-row cross-attention window.
 class DecoderAttention {

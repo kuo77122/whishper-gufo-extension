@@ -19,7 +19,7 @@ class Decoder {
   // on demand). The design directory contains the generated decoder xclbin
   // and its self/cross instruction streams.
   Decoder(gufo::npu::Device& device, Weights& weights,
-          const std::filesystem::path& attention_design);
+          const std::filesystem::path& attention_design, bool cpu_attention = false);
   ~Decoder();
   Decoder(const Decoder&) = delete;
   Decoder& operator=(const Decoder&) = delete;
@@ -30,6 +30,7 @@ class Decoder {
   // Append one token and return its FP32 logits, valid until the next call.
   std::span<const float> Step(std::uint32_t token);
   [[nodiscard]] bool UsesSharedContext() const;
+  [[nodiscard]] bool UsesCpuAttention() const;
 
  private:
   struct Impl;

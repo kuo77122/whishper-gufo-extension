@@ -69,17 +69,19 @@ bool Resolve(std::string_view root, std::string* error) {
 
 class Runner final : public ext::AsrRunner {
  public:
-  Runner(const fs::path& root, const fs::path& npu, bool timestamps)
+  Runner(const fs::path& root, const fs::path& npu, bool timestamps, bool cpu_attention)
       : timestamps_(timestamps), weights_(root / "model.safetensors"),
         tokenizer_(root / "vocab.json", root / "merges.txt"),
         policy_(tokenizer_, root / "generation_config.json"), device_(gufo::npu::Device::Open()),
         attention_plan_((npu / "encoder_attn.xclbin").string(), npu / "encoder_attn.elf"),
         attention_(attention_plan_), encoder_(device_, weights_, [this](const float* qkv, float* out) {
           attention_.Run(qkv, out);
-        }), decoder_(device_, weights_, npu) {}
+        }), decoder_(device_, weights_, npu, cpu_attention) {}
 
   std::string ModelId() const override { return kModel; }
-  std::string BackendName() const override { return "native-xdna2"; }
+  std::string BackendName() const override {
+    return decoder_.UsesCpuAttention() ? "native-xdna2+cpu" : "native-xdna2";
+  }
   std::size_t MaximumNewTokens() const override { return Decoder::kPositions - 4; }
   std::uint64_t MaximumAudioSeconds() const override { return kMaxSeconds; }
 
@@ -187,9 +189,10 @@ class Runner final : public ext::AsrRunner {
         result->inference_provenance = ext::TranscriptionInferenceProvenance{
             .source = "whisper_turbo",
             .audio_encoder = {"gufo-bfpgemm+xrt-attention", "npu", device, true, false},
-            .text_decoder = {decoder_.UsesSharedContext() ? "gufo-q8gemm+aie-attention-shared"
-                                                          : "gufo-q8gemm+aie-attention",
-                             "npu", device, true, false}};
+            .text_decoder = {decoder_.UsesCpuAttention() ? "gufo-q8gemm+cpu-attention"
+                              : decoder_.UsesSharedContext() ? "gufo-q8gemm+aie-attention-shared"
+                                                             : "gufo-q8gemm+aie-attention",
+                             decoder_.UsesCpuAttention() ? "npu+cpu" : "npu", device, true, false}};
       }
       result->decoded = result->text;
       result->timings.total_ms = Ms(start);
@@ -222,22 +225,29 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
     if (!options.projector_path.empty()) throw std::invalid_argument("Whisper does not take --mmproj");
     const auto* override_dir = ext::FindOption<std::string>(options.provider_options, "--whisper-npu-designs");
     const fs::path dir = override_dir ? fs::path(*override_dir) : root / "npu";
-    const bool shared = fs::is_regular_file(dir / "decoder_shared.xclbin");
-    if (shared && !fs::is_regular_file(dir / "decoder_shared_dispatch.so"))
-      throw std::runtime_error("missing shared decoder dispatch library under " + dir.string());
-    if (!shared && !fs::is_regular_file(dir / "decoder_attention_bf16x2.xclbin") &&
-        !fs::is_regular_file(dir / "decoder_attention_header.xclbin") &&
-        !fs::is_regular_file(dir / "decoder_attention.xclbin"))
-      throw std::runtime_error("missing decoder NPU xclbin under " + dir.string());
-    for (const auto* name : {"encoder_attn.xclbin", "encoder_attn.elf",
-                             "self_attention.insts", "cross_attention.insts"})
-      if (!fs::is_regular_file(dir / name)) throw std::runtime_error("missing NPU asset " + (dir / name).string());
-    for (int i = 2; i <= 28; ++i) {
-      const auto path = dir / ("self_attention_" + std::to_string(i) + ".insts");
-      if (!fs::is_regular_file(path)) throw std::runtime_error("missing NPU asset " + path.string());
+    const auto* cpu = ext::FindOption<bool>(options.provider_options, "--whisper-cpu-attention");
+    const bool cpu_attention = cpu && *cpu;
+    const auto require = [&](const fs::path& path) {
+      if (!fs::is_regular_file(dir / path))
+        throw std::runtime_error("missing NPU asset " + (dir / path).string());
+    };
+    require("encoder_attn.xclbin");
+    require("encoder_attn.elf");
+    if (!cpu_attention) {
+      const bool shared = fs::is_regular_file(dir / "decoder_shared.xclbin");
+      if (shared) {
+        require("decoder_shared_dispatch.so");
+      } else if (!fs::is_regular_file(dir / "decoder_attention_bf16x2.xclbin") &&
+                 !fs::is_regular_file(dir / "decoder_attention_header.xclbin")) {
+        require("decoder_attention.xclbin");
+      }
+      require("self_attention.insts");
+      require("cross_attention.insts");
+      for (int i = 2; i <= 28; ++i)
+        require("self_attention_" + std::to_string(i) + ".insts");
     }
     const auto* timestamps = ext::FindOption<bool>(options.provider_options, "--whisper-timestamps");
-    return std::make_unique<Runner>(root, dir, timestamps && *timestamps);
+    return std::make_unique<Runner>(root, dir, timestamps && *timestamps, cpu_attention);
   } catch (const std::exception& e) {
     if (error) *error = e.what();
     return nullptr;

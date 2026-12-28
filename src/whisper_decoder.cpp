@@ -5,7 +5,9 @@
 #include "whisper_encoder.hpp"
 #include "whisper_weights.hpp"
 
+#include <algorithm>
 #include <array>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -17,6 +19,7 @@ using Bfp = gufo::npu::BfpGemm;
 using Q8 = gufo::npu::Q8Gemm;
 constexpr int kWidth = Encoder::kWidth, kRows = Encoder::kRows;
 constexpr int kHidden = 5120, kLayers = 4;
+constexpr std::size_t kKvWidth = 2 * kWidth, kCrossElements = kRows * kKvWidth;
 constexpr auto kEmbedding = "model.decoder.embed_tokens.weight";
 constexpr auto kSharedDesign = "decoder_shared.xclbin";
 constexpr auto kSharedDispatch = "decoder_shared_dispatch.so";
@@ -99,17 +102,26 @@ struct Layer {
 }  // namespace
 
 struct Decoder::Impl {
-  Impl(gufo::npu::Device& device, Weights& weights, const std::filesystem::path& design)
-      : checkpoint(weights), shared(std::filesystem::is_regular_file(design / kSharedDesign)),
+  Impl(gufo::npu::Device& device, Weights& weights, const std::filesystem::path& design, bool cpu_attention)
+      : checkpoint(weights), shared(!cpu_attention && std::filesystem::is_regular_file(design / kSharedDesign)),
         q8(OpenProjection<Q8>(device, design, shared)),
         bfp(Bfp::Open(device, gufo::npu::FindDesign("bfpgemm"), std::size_t(32) << 20)),
-        attention(device, design, kPositions, BorrowProgram(q8, shared)), norm(weights, "model.decoder.layer_norm"),
+        norm(weights, "model.decoder.layer_norm"),
         positions(weights.Read("model.decoder.embed_positions.weight", {kPositions, kWidth})),
         token_id(whisper_bench::UploadQ8(q8, kVocab, kWidth, weights.Read(kEmbedding, {kVocab, kWidth}))) {
+    if (!cpu_attention) {
+      attention.emplace(device, design, kPositions, BorrowProgram(q8, shared));
+      cross_scratch = std::make_unique_for_overwrite<float[]>(kCrossElements);
+    }
     layers.reserve(kLayers);
     for (int index = 0; index < kLayers; ++index) {
       layers.emplace_back(q8, bfp, checkpoint, "model.decoder.layers." + std::to_string(index) + ".");
-      attention.AddSelfCache();
+      if (attention) {
+        attention->AddSelfCache();
+      } else {
+        self_host[index] = std::make_unique_for_overwrite<float[]>(kPositions * kKvWidth);
+        cross_host[index] = std::make_unique_for_overwrite<float[]>(kCrossElements);
+      }
     }
   }
 
@@ -117,12 +129,13 @@ struct Decoder::Impl {
   bool shared;
   Q8 q8;
   Bfp bfp;
-  whisper_bench::DecoderAttention attention;
+  std::optional<whisper_bench::DecoderAttention> attention;
   Norm norm;
   std::vector<float> positions;
   int token_id;
   std::vector<Layer> layers;
-  std::vector<float> cross = std::vector<float>(std::size_t(kRows) * 2 * kWidth);
+  std::unique_ptr<float[]> cross_scratch;
+  std::array<std::unique_ptr<float[]>, kLayers> self_host, cross_host;
   std::vector<float> logits = std::vector<float>(kVocab);
   std::array<float, kWidth> x, n, value, temp;
   std::array<float, 3 * kWidth> qkv;
@@ -131,10 +144,11 @@ struct Decoder::Impl {
 };
 
 Decoder::Decoder(gufo::npu::Device& device, Weights& weights,
-                 const std::filesystem::path& design)
-    : impl_(std::make_unique<Impl>(device, weights, design)) {}
+                 const std::filesystem::path& design, bool cpu_attention)
+    : impl_(std::make_unique<Impl>(device, weights, design, cpu_attention)) {}
 Decoder::~Decoder() = default;
 bool Decoder::UsesSharedContext() const { return impl_->shared; }
+bool Decoder::UsesCpuAttention() const { return !impl_->attention; }
 
 void Decoder::Prepare(std::span<const float> encoder) {
   if (encoder.size() != std::size_t(kRows) * kWidth)
@@ -144,14 +158,15 @@ void Decoder::Prepare(std::span<const float> encoder) {
   for (int index = 0; index < kLayers; ++index) {
     const auto& layer = d.layers[index];
     const auto* bias = layer.cross_v_bias.data();
-    d.bfp.Run(layer.cross_kv, encoder.data(), kRows, d.cross.data());
+    float* cross = d.attention ? d.cross_scratch.get() : d.cross_host[index].get();
+    d.bfp.Run(layer.cross_kv, encoder.data(), kRows, cross);
     host::ParallelFor(kRows, 32, [&](std::size_t first, std::size_t last) {
       for (auto row = first; row < last; ++row) {
-        auto* v = d.cross.data() + row * 2 * kWidth + kWidth;
+        auto* v = cross + row * kKvWidth + kWidth;
         for (int i = 0; i < kWidth; ++i) v[i] += bias[i];
       }
     });
-    d.attention.SetCrossCache(index, d.cross);
+    if (d.attention) d.attention->SetCrossCache(index, {cross, kCrossElements});
   }
   d.position = 0;
 }
@@ -171,11 +186,20 @@ std::span<const float> Decoder::Step(std::uint32_t token) {
       d.qkv[i] += l.self_q_bias[i];
       d.qkv[2 * kWidth + i] += l.self_v_bias[i];
     }
-    d.attention.SelfStep(index, d.qkv.data(), d.qkv.data() + kWidth, d.position, d.value.data());
+    if (d.attention) {
+      d.attention->SelfStep(index, d.qkv.data(), d.qkv.data() + kWidth, d.position, d.value.data());
+    } else {
+      auto* cache = d.self_host[index].get();
+      std::copy_n(d.qkv.data() + kWidth, kKvWidth, cache + d.position * kKvWidth);
+      whisper_bench::CpuDecoderAttention(d.qkv.data(), cache, d.position + 1, d.value.data());
+    }
     l.self_out.AddResidual(d.q8, d.value.data(), d.temp.data(), d.x.data());
     l.cross_norm.Run(d.x.data(), d.n.data());
     l.cross_q.Run(d.q8, d.n.data(), d.temp.data());
-    d.attention.Cross(index, d.temp.data(), d.value.data());
+    if (d.attention)
+      d.attention->Cross(index, d.temp.data(), d.value.data());
+    else
+      whisper_bench::CpuDecoderAttention(d.temp.data(), d.cross_host[index].get(), kRows, d.value.data());
     l.cross_out.AddResidual(d.q8, d.value.data(), d.temp.data(), d.x.data());
     l.ffn_norm.Run(d.x.data(), d.n.data());
     d.q8.Run(l.up.id, d.n.data(), 1, d.hidden.data());

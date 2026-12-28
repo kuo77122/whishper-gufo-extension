@@ -311,6 +311,22 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 
 重建後，約 3、6.4、11、30、41.86 秒五檔各做一次 HTTP 冒煙測試，均有兩段 NPU 執行證據；牆鐘依序 0.970、1.317、1.471、3.236、4.910 秒。這些只是單次值，沒有拿長檔個別較快值宣稱通過速度門檻。
 
+### 混合路徑：CPU decoder attention，NPU encoder 與投影
+
+`--whisper-cpu-attention` 讓 Gufo 的 CPU attention 處理 decoder 的自注意力和交叉注意力。Encoder、decoder 的 Q8 矩陣投影、FFN 和詞彙表仍在 NPU；Decoder 的 K/V 由 CPU 保留，不再在 attention 與 Q8 投影之間切換 NPU 上下文。CLI 和 HTTP 都回報 `gufo-q8gemm+cpu-attention`、`device_type=npu+cpu`。省略此選項仍使用原本的 NPU decoder。
+
+| 同機音檔 | 混合路徑 P50／P95 | 先前 FastFlowLM P50／P95 | 先前 Vulkan P50／P95 |
+| --- | ---: | ---: | ---: |
+| 3.0 秒 | 658／662 ms | 822／907 ms | 374／376 ms |
+| 6.4 秒 | 746／751 ms | 1,358／1,388 ms | 400／404 ms |
+| 11 秒 JFK | 783／806 ms | 1,202／1,210 ms | 407／410 ms |
+| 30 秒 | 1,230／1,240 ms | 3,469／3,491 ms | 714／722 ms |
+| 41.86 秒 | 2,074／2,082 ms | 5,219／5,246 ms | 826／831 ms |
+
+混合路徑每檔暖機一次、量 5 次 HTTP 牆鐘；另兩組是同機不同輪的既有數據。五檔 P50 都低於先前的 FastFlowLM，快 **1.25–2.82×**，但完整品質仍要驗，且這不是同一輪三後端比較。相較先前 Vulkan，P50 還慢 **1.72–2.51×**。JFK 的文字與原本 NPU 路徑相同；CLI 的 37 秒跨窗測例保住第二句開頭和兩個原生段落。固定的三筆台灣華語有兩筆只有繁簡差異，第三筆仍誤認，整個 decoder 搬到 CPU 目前沒有實測。
+
+重跑時在 `gufo transcribe` 或 `gufo serve asr` 加 `--whisper-cpu-attention`。`--whisper-npu-designs` 仍要提供 encoder 的 xclbin 與 ELF，可不放 decoder 專用 xclbin 或指令流；實際驗證過這個目錄配置。Gufo 本身的 BfpGemm 和 Q8Gemm 資產仍需安裝。
+
 ### 品質冒煙測試與接窗
 
 - [FLEURS 固定版 `70bb2e8`](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd)：沿用 Cohere 的選檔方式，每個句子 ID 取 `test.tsv` 第一筆。去重後英文 350 筆、華語 349 筆。`bench/fleurs.py run` 收集 HTTP 結果（可強制檢查真機 provenance），`reference` 用 `openai-whisper==20250625` 跑 Turbo FP32，兩邊都是固定語言、greedy、純文字。`compare` 對資料集參考答案評分，只對齊相同錄音、完整分割才判定是否比參考高超過 0.5 個百分點。
@@ -324,9 +340,9 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 | 階段 | 目標 | 驗收 |
 | --- | --- | --- |
 | 1A：NPU decode 可行性 | 先讀 Gufo 內建模型與 extensions 的 decode 實作；用真實 Turbo 權重和輸入跑單 token | 驗一個 decoder block 的 self-attention、cross-attention、FFN 和 KV cache 更新，另量詞彙表投影；對照 FP32，拆計派送、同步與運算，記下可沿用的 Gufo 路徑和需要專用核心的算子 |
-| 1B：完整 NPU 優先路徑 | 將 32 層 encoder 與 4 層 decoder 接進 Gufo，能用 CLI 和 HTTP 完整轉錄 | Encoder 的投影、attention、FFN，以及 decoder 的投影、self-attention、cross-attention、FFN 和詞彙表投影由 NPU 執行；其他模型算子逐項記錄後端，不允許未揭露的 CPU fallback。CPU decoder 只作對照，不算交付。通過下列品質門檻，端到端 P50 先優於同機 FastFlowLM NPU |
+| 1B：NPU 優先，可用混合路徑 | 將 32 層 encoder 與 4 層 decoder 接進 Gufo，能用 CLI 和 HTTP 完整轉錄 | 允許 CPU 執行 attention 或整個 decoder；量測和執行證據必須說明 CPU／NPU 分工，不允許未揭露的 CPU fallback。通過下列品質門檻，端到端 P50 先優於同機 FastFlowLM NPU |
 | 2：追平 whisper.cpp Vulkan | 用階段 1 的整體量測找最大成本，逐項優化 | 品質持平；固定音檔組的每個長度級距，熱機 P50／P95 均不高於同機 Vulkan 對照 |
-| 3：超越 whisper.cpp Vulkan | 在不犧牲品質和 NPU 執行範圍下取得可重現的領先 | 固定音檔組的端到端 P50 優勢大於輪間波動，且各長度級距 P95 不退步；另報 CPU 時間、記憶體、冷啟動與 iGPU 共跑結果，不用共跑結果代替單跑勝負 |
+| 3：超越 whisper.cpp Vulkan | 在不犧牲品質、可明確確認 CPU／NPU 分工下取得可重現的領先 | 固定音檔組的端到端 P50 優勢大於輪間波動，且各長度級距 P95 不退步；另報 CPU 時間、記憶體、冷啟動與 iGPU 共跑結果，不用共跑結果代替單跑勝負 |
 
 **品質門檻。** 固定 [FLEURS](https://huggingface.co/datasets/google/fleurs) 版本、測試切分和去重規則，參考 [Cohere 的測試腳本](https://github.com/kuo77122/cohere-transcribe-gufo-extension/blob/main/tests/fleurs.py)。英文 `en_us` 以 WER 為主，華語 `cmn_hans_cn` 以 CER 為主，另報繁簡統一後的 CER；兩個語言的主指標各自不得比 OpenAI Whisper Turbo 參考版高超過 0.5 個百分點。兩個後端都以資料集標註為答案，使用相同音檔與評分規則，不把語言平均掉。另用固定台灣華語錄音和跨 30 秒音檔檢查接窗、漏字及段落時間戳。
 

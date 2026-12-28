@@ -101,17 +101,7 @@ int ReadWeight(const Path& dir, Matrix matrix, gufo::npu::Q8Gemm* gemm) {
   return gemm ? whisper_bench::UploadQ8(*gemm, shape.outputs, shape.inputs, weights) : 0;
 }
 
-void CpuAttention(const float* q, const float* cache, std::size_t rows, float* out) {
-  // The single-query Gufo host path accepts an independent key range. Each
-  // cached row stores K then V, so both strides span twice the model width.
-  const host::AttentionArgs args{q, kWidth, cache, kKvWidth, cache + kWidth,
-                                  kKvWidth, out, kWidth, 1, kHeads, kHeads,
-                                  kHeadWidth, kHeadWidth, 0.125f};
-  host::Attention(args, [rows](std::size_t, std::size_t* begin, std::size_t* end) {
-    *begin = 0;
-    *end = rows;
-  });
-}
+using whisper_bench::CpuDecoderAttention;
 
 void AddResidual(float* state, const float* projected, const float* bias) {
   for (int i = 0; i < kWidth; ++i) state[i] += projected[i] + bias[i];
@@ -189,12 +179,12 @@ void LayerStep(const MatrixIds& ids, gufo::npu::Q8Gemm& gemm, LayerFixture& f,
       timing[kSelfRun] += t.dispatch_wait;
       timing[kSelfSyncOut] += t.sync_out;
     } else {
-      CpuAttention(s.qkv.data(), f.self_cache.data(), self_rows, s.attn.data());
+      CpuDecoderAttention(s.qkv.data(), f.self_cache.data(), self_rows, s.attn.data());
     }
   });
   if (npu && verify) {
     std::array<float, kWidth> oracle;
-    CpuAttention(s.qkv.data(), f.self_cache.data(), self_rows, oracle.data());
+    CpuDecoderAttention(s.qkv.data(), f.self_cache.data(), self_rows, oracle.data());
     Verify("self_attention", oracle, s.attn.data(), 2e-4, 0.99999);
   }
   project(kSelfOutWall, kSelfOut, s.attn.data(), s.projected.data());
@@ -213,12 +203,12 @@ void LayerStep(const MatrixIds& ids, gufo::npu::Q8Gemm& gemm, LayerFixture& f,
       timing[kCrossRun] += t.dispatch_wait;
       timing[kCrossSyncOut] += t.sync_out;
     } else {
-      CpuAttention(s.q.data(), f.cross_cache.data(), kCrossRows, s.attn.data());
+      CpuDecoderAttention(s.q.data(), f.cross_cache.data(), kCrossRows, s.attn.data());
     }
   });
   if (npu && verify) {
     std::array<float, kWidth> oracle;
-    CpuAttention(s.q.data(), f.cross_cache.data(), kCrossRows, oracle.data());
+    CpuDecoderAttention(s.q.data(), f.cross_cache.data(), kCrossRows, oracle.data());
     Verify("cross_attention", oracle, s.attn.data(), 2e-4, 0.99999);
   }
   project(kCrossOutWall, kCrossOut, s.attn.data(), s.projected.data());
