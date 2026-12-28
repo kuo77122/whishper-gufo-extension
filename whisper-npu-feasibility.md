@@ -333,6 +333,12 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 
 因為有可重現的文字退步，這個變體沒有併入 CLI／HTTP。重建原路徑後，6.4 秒的輸出與改動前逐字一致，並確認回到 1,500 rows。當時和完整品質評估共跑，未採這輪延遲。實驗差異和原始結果保存在本機 `compact-window/experiment.patch` 與 `compact-window/clip6.4.json`。
 
+### 不縮窗：只跳過卷積中重複的補零結果
+
+保留全部 1,500 個 encoder rows 和所有 attention keys，只在最後一段 log-mel 已全為零時，算出兩層卷積各自第一個恆定輸出，複製到其餘補零位置。以 `0、254、255、256、1100、2999、3000` 個有效 frames 分別與原路徑比較，32 層 encoder 最終輸出全部逐值相同。
+
+兩層卷積的交錯微基準只省 **0.6–1.1 ms P50**，不足以為這個改動保留另一套卷積資料路徑；已撤回，重新建置後 JFK 仍正確。測試與完整品質評估共跑，未當作端到端延遲。原始數值及暫存差異保存在本機 `exact-conv/{results.log,conv.results,experiment.patch}`。
+
 ### 品質冒煙測試與接窗
 
 - [FLEURS 固定版 `70bb2e8`](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd)：沿用 Cohere 的選檔方式，每個句子 ID 取 `test.tsv` 第一筆。去重後英文 350 筆、華語 349 筆。`bench/fleurs.py run` 收集 HTTP 結果（可強制檢查真機 provenance），`reference` 用 `openai-whisper==20250625` 跑 Turbo FP32，兩邊都是固定語言、greedy、純文字。`compare` 對資料集參考答案評分，只對齊相同錄音、完整分割才判定是否比參考高超過 0.5 個百分點。
