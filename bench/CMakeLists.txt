@@ -48,6 +48,24 @@ foreach(bench IN ITEMS encoder_block attention joint_context decoder_step npu_en
   target_link_libraries(${bench} PRIVATE gufo_bfpgemm)
 endforeach()
 
+option(WHISPER_BENCH_ENCODER_CONTEXT "Build the shared encoder context experiment" OFF)
+if(WHISPER_BENCH_ENCODER_CONTEXT)
+  # Patch a build-local copy; the Gufo checkout and production extension stay untouched.
+  set(bfp_context "${CMAKE_CURRENT_BINARY_DIR}/bfp_context")
+  file(MAKE_DIRECTORY "${bfp_context}/src/platform/npu")
+  foreach(file IN ITEMS bfp_gemm.cpp bfp_gemm.hpp)
+    configure_file("${GUFO_NPU_DIR}/${file}" "${bfp_context}/src/platform/npu/${file}" COPYONLY)
+  endforeach()
+  set(context_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/gufo-v0.45.0-bfp-context.patch")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${context_patch}")
+  execute_process(COMMAND patch --batch -p1 -i "${context_patch}"
+                  WORKING_DIRECTORY "${bfp_context}" COMMAND_ERROR_IS_FATAL ANY)
+  add_executable(encoder_context encoder_context.cpp "${bfp_context}/src/platform/npu/bfp_gemm.cpp")
+  target_include_directories(encoder_context BEFORE PRIVATE "${bfp_context}" "${CMAKE_CURRENT_LIST_DIR}/../src")
+  target_compile_options(encoder_context PRIVATE -march=native -Wall -Wextra -Wpedantic)
+  target_link_libraries(encoder_context PRIVATE gufo_bfpgemm)
+endif()
+
 option(WHISPER_BENCH_HIP "Build the gfx1151 ROCm/HIP decoder probes" OFF)
 if(WHISPER_BENCH_HIP)
   enable_language(HIP)

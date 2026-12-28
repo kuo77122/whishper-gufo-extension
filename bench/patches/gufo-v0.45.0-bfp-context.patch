@@ -1,0 +1,28 @@
+--- a/src/platform/npu/bfp_gemm.hpp
++++ b/src/platform/npu/bfp_gemm.hpp
+@@ -55,6 +55,10 @@
+   static BfpGemm Open(Device& device, const std::filesystem::path& dir,
+                       std::size_t arena_bytes = std::size_t(1) << 30);
+ 
++  /// Borrow the main image for another sequence. The caller must serialize
++  /// dispatches and keep this BfpGemm alive while the Program is borrowed.
++  [[nodiscard]] Program& program() const;
++
+   BfpGemm();
+   ~BfpGemm();
+   BfpGemm(BfpGemm&&) noexcept;
+--- a/src/platform/npu/bfp_gemm.cpp
++++ b/src/platform/npu/bfp_gemm.cpp
+@@ -908,6 +908,12 @@
+   return g;
+ }
+ 
++Program& BfpGemm::program() const {
++  if (!impl_)
++    throw Error("BfpGemm: no loaded design");
++  return impl_->modes[0].program;
++}
++
+ BfpGemm::BfpGemm() = default;
+ BfpGemm::~BfpGemm() = default;
+ BfpGemm::BfpGemm(BfpGemm&&) noexcept = default;

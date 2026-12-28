@@ -675,3 +675,32 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" \
 每筆均核對 encoder 與 decoder 的執行證據；三個音檔在三條路徑的轉錄文字均相同，41.86 秒檔均有跨過 30 秒的原生時間戳。在同一檔另開 `GUFO_NPU_PROFILE=1` 單跑 JFK，32 次 attention 後的輸出投影，`npu` 欄的中位數是 CPU attention **0.653 ms**、自製版 **2.964 ms**，累計差約 **78 ms**；該欄含等待，不等於純硬體算時。單算子接近 CPU，整體卻仍慢約 13–14%。下一輪應先比較自製 attention 與 Gufo GEMM 共用派送上下文的成本，不以單算子成績判定可發行。此輪未執行全量 FLEURS，不改預設。
 
 重跑時將 `bench/compare_npu_attention.py` 的 `--cpu`、`--native`、`--amd` 分別指向三個 Gufo `/v1/audio/transcriptions`；`--amd` 可省略。逐筆 HTTP 資料與 projection profile 放在本機 `own-encoder-attn/{final-http.jsonl,profile-*.log}`。
+
+### BFP 投影與自製 attention 共用上下文
+
+用 JFK 第 0 層真實資料，只測 `QKV＋bias → attention → O 投影`，不含兩個 LayerNorm、殘差、FFN 或 decoder。把 BFP 和 attention 分別放在同一映像的四欄與四欄：BFP 將八組邏輯輸出分兩次在四欄執行，保留 Gufo 原本的宿主 packing。比較一個與兩個硬體上下文時，兩組用同一份編譯映像、同一組 BFP 權重和指令；另外測全八欄各用一個上下文的現行做法。每筆先在該路徑的 BFP 上跑一次不計時投影，不讓上一組的上下文影響本筆第一個測量。
+
+重啟探針做兩輪，每輪各模式 20 次交替量測。以下為兩輪的 P50／P95，單位 ms：
+
+| 配置 | 第一輪 | 第二輪 |
+| --- | ---: | ---: |
+| 四欄＋四欄，分離上下文 | 50.22／50.70 | 50.13／50.65 |
+| 四欄＋四欄，共用上下文 | 45.01／45.56 | 45.00／45.73 |
+| 四欄＋四欄，共用上下文、直接打包 | 44.34／44.82 | 44.32／44.53 |
+| 全八欄，分離上下文 | 29.12／30.01 | 29.26／30.22 |
+
+共享上下文省約 **5.1 ms／層**，其中 O 投影約 **3.92 → 1.30 ms**。直接打包讓 BFP 的 host epilogue 將輸出寫成 attention 需要的 BF16 排列，不先建立 FP32 QKV 矩陣；仍需把緩衝區同步給 NPU，不能視為裝置端直通。這只再省約 **0.67 ms／層**。Gufo 原版投影與四欄投影結果逐值相同，兩輪所有可比的 QKV、attention 輸出與 O 投影也都逐值相同。
+
+靜態分欄使 attention 從約 **24.0 增到 41.0 ms**，反而比現有全八欄慢；這個配置只供探針，不改後端。若要在全八欄下消掉切換成本，需另驗同一上下文中切換配置，而不是保留這個四欄分割。
+
+```sh
+sh bench/build_encoder_context.sh "$GUFO_SOURCE_DIR" "$IRON_VENV" \
+  "$XCLBINUTIL" "$SHARED_DESIGNS"
+cmake -S bench -B "$BENCH_BUILD" -DGUFO_SOURCE_DIR="$GUFO_SOURCE_DIR" \
+  -DGUFO_PORTABLE_DIR="$GUFO_PORTABLE_DIR" -DWHISPER_BENCH_ENCODER_CONTEXT=ON
+cmake --build "$BENCH_BUILD" --target encoder_context
+sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_context" \
+  "$FIXTURE" "$SHARED_DESIGNS" "$DESIGNS" 20
+```
+
+`$DESIGNS` 是上一節全八欄的 attention 產物。探針只在建置目錄內修補 Gufo BFP 以借用 `Program`；不更動 Gufo 原始碼或 production extension 的派送。逐階段結果在本機 `shared-encoder/controlled-{1,2}.log`。

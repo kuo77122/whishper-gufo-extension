@@ -1,5 +1,6 @@
 """Generate Whisper encoder attention for the eight-column XDNA2 target."""
 
+import argparse
 import numpy as np
 
 from aie.dialects import aie, aiex
@@ -7,7 +8,7 @@ from aie.extras.context import mlir_mod_ctx
 from aie.helpers.dialects.scf import _for, forever_
 
 HEADS, ROWS, WIDTH = 20, 1500, 64
-COLS, WORKERS, QUERIES, KEYS = 8, 4, 8, 128
+WORKERS, QUERIES, KEYS = 4, 8, 128
 CHUNKS = (ROWS + KEYS - 1) // KEYS
 GROUPS = (ROWS + WORKERS * QUERIES - 1) // (WORKERS * QUERIES)
 Q = QUERIES * WIDTH
@@ -69,9 +70,13 @@ def worker(tile, q, kv, out, kernel):
             out.release(produce, 1)
 
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--columns", type=int, choices=(4, 8), default=8)
+columns = parser.parse_args().columns
+target = aie.AIEDevice.npu2 if columns == 8 else aie.AIEDevice.npu2_4col
 with mlir_mod_ctx() as ctx:
 
-    @aie.device(aie.AIEDevice.npu2, sym_name="whisper_encoder_attention")
+    @aie.device(target, sym_name="whisper_encoder_attention")
     def design():
         file = "encoder_attention_kernels.o"
         state = f32(Q + 2 * QUERIES)
@@ -81,7 +86,7 @@ with mlir_mod_ctx() as ctx:
             aie.external_func("encoder_attention_tail", [bf16(Q), bf16(KV), state], link_with=file),
             aie.external_func("encoder_attention_finish", [state, f32(Q)], link_with=file),
         )
-        streams = [column(col, kernel) for col in range(COLS)]
+        streams = [column(col, kernel) for col in range(columns)]
         queries = GROUPS * WORKERS * Q
         kv_words = KV // 2
 
@@ -90,8 +95,8 @@ with mlir_mod_ctx() as ctx:
                                f32(HEADS * queries), sym_name="encoder_attention")
         def transfer(q, kv, out):
             group_words = WORKERS * Q
-            for first in range(0, HEADS, COLS):
-                split = 2 if HEADS - first < COLS else 1
+            for first in range(0, HEADS, columns):
+                split = 2 if HEADS - first < columns else 1
                 for col, (q_fifo, kv_fifo, out_fifo) in enumerate(streams):
                     head = first + col // split
                     start = (col % split) * GROUPS // split
