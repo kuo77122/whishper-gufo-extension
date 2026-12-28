@@ -403,7 +403,7 @@ python3 bench/llm_contention.py \
 
 每個條件首筆暖機資料標為 `round: -1`，不計入分位數。`prefill` 在送出 LLM 請求時啟動轉錄，`decode` 收到第一筆非空生成文字才啟動。生成速度是整個 128 token 回應的平均，不是只計兩個請求重疊區間的瞬時速度；`overlap_ms` 另外記錄實際重疊時間。
 
-**實測：保住 LLM 速度，不是讓轉錄更快。** 每組 20 次；兩後端在各音檔的轉錄文字一致。表中延遲為毫秒，括號前後分別是 P50／P95；生成速度為 P50。
+**實測：保住 LLM 速度，不是讓轉錄更快。** 每組 20 次；兩後端在各音檔的轉錄文字一致。表中延遲為 P50／P95（毫秒）；生成速度為 P50。
 
 | 音檔／啟動轉錄時機 | 轉錄 NPU＋CPU | 轉錄 Vulkan | LLM 首字：獨跑／NPU＋CPU／Vulkan | LLM 生成：獨跑／NPU＋CPU／Vulkan |
 | --- | ---: | ---: | ---: | ---: |
@@ -424,4 +424,14 @@ python3 bench/llm_contention.py \
 | 30.0 秒 | 817／818 ms | 3,469／3,491 ms |
 | 41.86 秒 | 1,562／1,565 ms | 5,219／5,246 ms |
 
-下一步量 GPU／NPU 單次交接，判斷混合路徑能否縮短轉錄。先前 encoder 的 8×8 最小共同設計仍維持暫停；不把單層或單一算子倍率當成轉錄加速。
+### NPU／Vulkan 交接探針：短音檔暫不納入發行
+
+以相同 11 秒 JFK 實測。以暫存的 whisper.cpp v1.8.4 插樁，在 encoder 最後一層正規化後、decoder cross-K/V 計算前匯出或注入 `[1500,1280]` FP32 張量（7,680,000 bytes）。不改 Gufo 正式程式碼。兩個交換方向、Vulkan 原始路徑以及 Vulkan 自己匯出再匯入的對照，轉錄文字逐字相同。以下是分段探針，不是同一 HTTP 請求，也不含探針的檔案 I/O：
+
+| 路徑 | 實測 | 判斷 |
+| --- | --- | --- |
+| NPU encoder → Vulkan decoder | 主機到 Vulkan **0.63 ms**；Vulkan cross-K/V 與匯入合計約 **9 ms**；逐 token 解碼約 **35 ms**。NPU encoder 在本輪暖機 P50 **732 ms**，較早一輪為 **530 ms** | 即使用較快一輪，encoder 單獨已超過全 Vulkan JFK 的歷史 HTTP P50 **407 ms**；不能靠換 decoder 追平 |
+| Vulkan encoder → NPU decoder | Vulkan 到主機 **0.71 ms**；NPU decoder 暖機 P50：cross-K/V **10.5 ms**、逐 token **917 ms** | 瓶頸在 NPU 逐 token，不是 7.68 MB 的交接 |
+| Vulkan encoder → CPU 逐 token | 同樣讀回到主機，仍由 NPU 做 cross-K/V；暖機 P50 分別為 **9.5 ms** 與 **184 ms** | 只證明可解碼。Vulkan CLI 的 **211 ms** encoder 指標含原本的 GPU cross-K/V，不能把數字直接相加當作整體延遲 |
+
+JFK 只證明介面打通；不能代替完整品質或各長度級距速度比較。此輪保留 NPU＋CPU，暫不新增 NPU＋GPU 發行路徑。探針、對照及原始資料保存在本機 benchmark cache 的 `llm-contention/{handoff.sh,handoff.patch,encoder-handoff.cpp,handoff-*.log}`。先前 encoder 的 8×8 最小共同設計仍維持暫停。
