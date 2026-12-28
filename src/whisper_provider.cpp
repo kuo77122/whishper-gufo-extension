@@ -69,14 +69,14 @@ bool Resolve(std::string_view root, std::string* error) {
 
 class Runner final : public ext::AsrRunner {
  public:
-  Runner(const fs::path& root, const fs::path& npu, bool timestamps, bool cpu_attention)
+  Runner(const fs::path& root, const fs::path& npu, bool timestamps, bool cpu_attention, bool cpu_decoder)
       : timestamps_(timestamps), weights_(root / "model.safetensors"),
         tokenizer_(root / "vocab.json", root / "merges.txt"),
         policy_(tokenizer_, root / "generation_config.json"), device_(gufo::npu::Device::Open()),
         attention_plan_((npu / "encoder_attn.xclbin").string(), npu / "encoder_attn.elf"),
         attention_(attention_plan_), encoder_(device_, weights_, [this](const float* qkv, float* out) {
           attention_.Run(qkv, out);
-        }), decoder_(device_, weights_, npu, cpu_attention) {}
+        }), decoder_(device_, weights_, npu, cpu_attention, cpu_decoder) {}
 
   std::string ModelId() const override { return kModel; }
   std::string BackendName() const override {
@@ -189,7 +189,8 @@ class Runner final : public ext::AsrRunner {
         result->inference_provenance = ext::TranscriptionInferenceProvenance{
             .source = "whisper_turbo",
             .audio_encoder = {"gufo-bfpgemm+xrt-attention", "npu", device, true, false},
-            .text_decoder = {decoder_.UsesCpuAttention() ? "gufo-q8gemm+cpu-attention"
+            .text_decoder = {decoder_.UsesCpuProjection() ? "gufo-bfpgemm-prefill+cpu-vnni-decode"
+                              : decoder_.UsesCpuAttention() ? "gufo-q8gemm+cpu-attention"
                               : decoder_.UsesSharedContext() ? "gufo-q8gemm+aie-attention-shared"
                                                              : "gufo-q8gemm+aie-attention",
                              decoder_.UsesCpuAttention() ? "npu+cpu" : "npu", device, true, false}};
@@ -226,7 +227,9 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
     const auto* override_dir = ext::FindOption<std::string>(options.provider_options, "--whisper-npu-designs");
     const fs::path dir = override_dir ? fs::path(*override_dir) : root / "npu";
     const auto* cpu = ext::FindOption<bool>(options.provider_options, "--whisper-cpu-attention");
-    const bool cpu_attention = cpu && *cpu;
+    const auto* cpu_decoder_option = ext::FindOption<bool>(options.provider_options, "--whisper-cpu-decoder");
+    const bool cpu_decoder = cpu_decoder_option && *cpu_decoder_option;
+    const bool cpu_attention = cpu_decoder || (cpu && *cpu);
     const auto require = [&](const fs::path& path) {
       if (!fs::is_regular_file(dir / path))
         throw std::runtime_error("missing NPU asset " + (dir / path).string());
@@ -247,7 +250,7 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
         require("self_attention_" + std::to_string(i) + ".insts");
     }
     const auto* timestamps = ext::FindOption<bool>(options.provider_options, "--whisper-timestamps");
-    return std::make_unique<Runner>(root, dir, timestamps && *timestamps, cpu_attention);
+    return std::make_unique<Runner>(root, dir, timestamps && *timestamps, cpu_attention, cpu_decoder);
   } catch (const std::exception& e) {
     if (error) *error = e.what();
     return nullptr;

@@ -11,7 +11,8 @@
 namespace whisper_bench {
 inline constexpr int kQ8Block = 32;
 
-inline int UploadQ8(gufo::npu::Q8Gemm& gemm, int outputs, int inputs,
+template<class Gemm>
+inline int UploadQ8(Gemm& gemm, int outputs, int inputs,
                     std::span<const float> weights) {
   std::vector<std::int8_t> codes(weights.size());
   std::vector<float> scales(weights.size() / kQ8Block);

@@ -327,6 +327,20 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 
 重跑時在 `gufo transcribe` 或 `gufo serve asr` 加 `--whisper-cpu-attention`。`--whisper-npu-designs` 仍要提供 encoder 的 xclbin 與 ELF，可不放 decoder 專用 xclbin 或指令流；實際驗證過這個目錄配置。Gufo 本身的 BfpGemm 和 Q8Gemm 資產仍需安裝。
 
+### 將逐 token decoder 全放在 CPU
+
+`--whisper-cpu-decoder` 使用 AVX-512 VNNI 跑每個 token 的 Q8 投影、FFN 和詞彙表，attention／KV cache 也在 CPU；每個音訊窗的 encoder 和 cross K/V 預計算仍是 NPU BfpGemm。CLI／HTTP 回報 `gufo-bfpgemm-prefill+cpu-vnni-decode`，不需要 decoder 專用 NPU xclbin 或 Gufo 共用上下文補丁。
+
+| 同機音檔 | CPU 逐 token decoder P50／P95 | CPU attention＋NPU 投影 P50／P95 |
+| --- | ---: | ---: |
+| 3.0 秒 | 599／602 ms | 658／662 ms |
+| 6.4 秒 | 643／645 ms | 746／751 ms |
+| 11 秒 JFK | 653／660 ms | 783／806 ms |
+| 30 秒 | 851／859 ms | 1,230／1,240 ms |
+| 41.86 秒 | 1,537／1,639 ms | 2,074／2,082 ms |
+
+每檔暖機一次、量 5 次 HTTP；CPU 逐 token 路徑與 CPU attention 路徑分不同輪。五檔 P50 都降低 **9–31%**；JFK 的單次 CLI decoder 計時從 241 降到 118 ms。五檔中四檔逐字一致，6.4 秒末尾多辨識出一個不完整的音節。37 秒跨窗測例通過；新量化執行路徑仍需要完整 FLEURS，不能沿用 CPU attention 路徑的品質驗收。JFK 仍慢於先前 Vulkan 的 407 ms。
+
 ### 淘汰縮短 encoder 補零視窗的直接做法
 
 初步把短檔的 log-mel 補到下一個 128-frame 級距再加 128 frames，縮短 encoder 和 decoder cross K/V；短視窗改用 Gufo CPU encoder attention，保留 NPU 矩陣投影。JFK 以 640 個 encoder rows 仍轉錄出原句；6.4 秒測例縮到 384 rows 後反覆輸出同一個未完成的短語，未縮窗對照沒有重複。30 秒完整窗仍走 1,500 rows；41.86 秒的共跑試驗逾時，未取得可比較的結果。

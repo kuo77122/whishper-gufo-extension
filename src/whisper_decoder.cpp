@@ -1,5 +1,6 @@
 #include "whisper_decoder.hpp"
 
+#include "cpu_projection.hpp"
 #include "decoder_attention.hpp"
 #include "q8_weights.hpp"
 #include "whisper_encoder.hpp"
@@ -10,6 +11,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace whisper_turbo {
@@ -45,6 +47,28 @@ gufo::npu::Program* BorrowProgram(Gemm& gemm, bool shared) {
   }
 }
 
+class Projection {
+ public:
+  Projection(gufo::npu::Device& device, const std::filesystem::path& design, bool shared, bool cpu)
+      : engine_(cpu ? Engine(std::in_place_type<CpuProjection>)
+                    : Engine(std::in_place_type<Q8>, OpenProjection<Q8>(device, design, shared))) {}
+
+  int Upload(int outputs, int inputs, std::span<const std::int8_t> codes, std::span<const float> scales) {
+    return std::visit([&](auto& engine) { return engine.Upload(outputs, inputs, codes, scales); }, engine_);
+  }
+  void Run(int id, const float* in, int rows, float* out) {
+    std::visit([&](auto& engine) { engine.Run(id, in, rows, out); }, engine_);
+  }
+  gufo::npu::Program* SharedProgram(bool shared) {
+    return shared ? BorrowProgram(std::get<Q8>(engine_), true) : nullptr;
+  }
+  [[nodiscard]] bool UsesCpu() const { return std::holds_alternative<CpuProjection>(engine_); }
+
+ private:
+  using Engine = std::variant<Q8, CpuProjection>;
+  Engine engine_;
+};
+
 struct Norm {
   Norm(Weights& source, const std::string& name)
       : scale(source.Read(name + ".weight", {kWidth})), bias(source.Read(name + ".bias", {kWidth})) {}
@@ -55,14 +79,14 @@ struct Norm {
 };
 
 struct Matrix {
-  Matrix(Q8& gemm, Weights& w, const std::string& name, unsigned outputs, unsigned inputs)
+  Matrix(Projection& gemm, Weights& w, const std::string& name, unsigned outputs, unsigned inputs)
       : bias(w.Read(name + ".bias", {outputs})),
         id(whisper_bench::UploadQ8(gemm, outputs, inputs, w.Read(name + ".weight", {outputs, inputs}))) {}
-  void Run(Q8& gemm, const float* input, float* output) const {
+  void Run(Projection& gemm, const float* input, float* output) const {
     gemm.Run(id, input, 1, output);
     for (std::size_t i = 0; i < bias.size(); ++i) output[i] += bias[i];
   }
-  void AddResidual(Q8& gemm, const float* input, float* temp, float* output) const {
+  void AddResidual(Projection& gemm, const float* input, float* temp, float* output) const {
     Run(gemm, input, temp);
     for (int i = 0; i < kWidth; ++i) output[i] += temp[i];
   }
@@ -81,7 +105,7 @@ std::vector<float> MergeProjections(Weights& w, const std::string& prefix, std::
 }
 
 struct Layer {
-  Layer(Q8& gemm, Bfp& prefill, Weights& w, const std::string& prefix)
+  Layer(Projection& gemm, Bfp& prefill, Weights& w, const std::string& prefix)
       : self_norm(w, prefix + "self_attn_layer_norm"),
         cross_norm(w, prefix + "encoder_attn_layer_norm"), ffn_norm(w, prefix + "final_layer_norm"),
         self_out(gemm, w, prefix + "self_attn.out_proj", kWidth, kWidth),
@@ -102,15 +126,16 @@ struct Layer {
 }  // namespace
 
 struct Decoder::Impl {
-  Impl(gufo::npu::Device& device, Weights& weights, const std::filesystem::path& design, bool cpu_attention)
+  Impl(gufo::npu::Device& device, Weights& weights, const std::filesystem::path& design,
+       bool cpu_attention, bool cpu_projection)
       : checkpoint(weights), shared(!cpu_attention && std::filesystem::is_regular_file(design / kSharedDesign)),
-        q8(OpenProjection<Q8>(device, design, shared)),
+        q8(device, design, shared, cpu_projection),
         bfp(Bfp::Open(device, gufo::npu::FindDesign("bfpgemm"), std::size_t(32) << 20)),
         norm(weights, "model.decoder.layer_norm"),
         positions(weights.Read("model.decoder.embed_positions.weight", {kPositions, kWidth})),
         token_id(whisper_bench::UploadQ8(q8, kVocab, kWidth, weights.Read(kEmbedding, {kVocab, kWidth}))) {
     if (!cpu_attention) {
-      attention.emplace(device, design, kPositions, BorrowProgram(q8, shared));
+      attention.emplace(device, design, kPositions, q8.SharedProgram(shared));
       cross_scratch = std::make_unique_for_overwrite<float[]>(kCrossElements);
     }
     layers.reserve(kLayers);
@@ -127,7 +152,7 @@ struct Decoder::Impl {
 
   Weights& checkpoint;
   bool shared;
-  Q8 q8;
+  Projection q8;
   Bfp bfp;
   std::optional<whisper_bench::DecoderAttention> attention;
   Norm norm;
@@ -144,11 +169,12 @@ struct Decoder::Impl {
 };
 
 Decoder::Decoder(gufo::npu::Device& device, Weights& weights,
-                 const std::filesystem::path& design, bool cpu_attention)
-    : impl_(std::make_unique<Impl>(device, weights, design, cpu_attention)) {}
+                 const std::filesystem::path& design, bool cpu_attention, bool cpu_projection)
+    : impl_(std::make_unique<Impl>(device, weights, design, cpu_attention || cpu_projection, cpu_projection)) {}
 Decoder::~Decoder() = default;
 bool Decoder::UsesSharedContext() const { return impl_->shared; }
 bool Decoder::UsesCpuAttention() const { return !impl_->attention; }
+bool Decoder::UsesCpuProjection() const { return impl_->q8.UsesCpu(); }
 
 void Decoder::Prepare(std::span<const float> encoder) {
   if (encoder.size() != std::size_t(kRows) * kWidth)

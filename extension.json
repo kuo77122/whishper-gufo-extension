@@ -33,6 +33,12 @@
     "commands": ["serve asr", "transcribe"],
     "providers": ["whisper-large-v3-turbo"],
     "help": "Run decoder attention on CPU; keep the encoder and decoder matrix projections on NPU"
+  }, {
+    "name": "--whisper-cpu-decoder",
+    "type": "boolean",
+    "commands": ["serve asr", "transcribe"],
+    "providers": ["whisper-large-v3-turbo"],
+    "help": "Run token-by-token decoding on an AVX-512 VNNI CPU; keep the encoder and cross-K/V prefill on NPU"
   }],
   "models": [{
     "id": "whisper-large-v3-turbo",
