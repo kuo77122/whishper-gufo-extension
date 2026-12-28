@@ -510,3 +510,26 @@ cmake --build build-hip --target hip_projection
 LD_LIBRARY_PATH="$ROCM/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   build-hip/hip_projection "$FIXTURE"
 ```
+
+### 四層 HIP decoder：先保留 FP32 activation
+
+探針讀入真實四層權重，self-KV 從空繼續寫入，每層的 cross-KV、權重和 scratch 一次上傳後留在 GPU。以 fixture 提供已加位置編碼的 token 輸入與預先計算的 cross-KV；每步只回傳 logits。這不是 ASR provider 的完整推論：不計權重上傳、編碼、cross-K/V 建置、token 選擇或 HTTP。
+
+使用 packed W8A8 dot4 跑 17 個 token，末步 logits 對 FP32 的相對 L2 為 **4.109%**，高於既有 **3%** 門檻。改用同一份 Q8 權重、FP32 activation（W8A32），用同一套 fixture 重跑：
+
+| 連續 token | 末步 logits 相對 L2 | cosine | 末步 top-1 | 每步 P50／P95（含同步及 logits 下載） |
+| --- | ---: | ---: | --- | ---: |
+| 1 | 0.621% | 0.999993 | 與 FP32 一致 | 2.206／2.317 ms |
+| 4 | 0.272% | 0.999997 | 與 FP32 一致 | 2.325／2.339 ms |
+| 17 | 1.671% | 0.999940 | 與 FP32 一致 | 2.315／2.335 ms |
+| 448 | 2.155% | 0.999772 | 與 FP32 一致 | 2.459／2.584 ms |
+
+和獨立的 CPU W8A8 四層對照相比，4 和 17 步的 top-1 也逐步相同。保留 W8A32 作為整合起點，先不要為了單投影數字把所有 activation 都改成 INT8。
+
+```sh
+cmake --build build-hip --target hip_decoder_fixture
+LD_LIBRARY_PATH="$ROCM/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  build-hip/hip_decoder_fixture "$FOUR_LAYER_FIXTURE" 17
+```
+
+`FOUR_LAYER_FIXTURE` 由 `bench/prepare_decoder_fixture.py --layers 4 --prompt-tokens …` 產生。第二個參數要等於產生 fixture 時的 token 數。
