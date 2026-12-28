@@ -644,3 +644,18 @@ python3 bench/compare_whisper_backends.py \
 | Decode | Vulkan | 756／821 | 494 | 61.1 |
 
 純 HIP 在這次共跑快於 Vulkan ASR，但仍拖慢同一張 iGPU 上的 LLM；優先保留 LLM 容量時，另有前述 NPU＋CPU。逐筆資料在 `rocm-hip/restart-split/coload.jsonl`（基準腳本的 `npu` 欄值在這一輪代表純 HIP，比對的是 HIP provenance）。
+
+## 不依賴外部資產的 NPU encoder attention
+
+在 Strix Halo 的八欄 XDNA2 上，用自己的 AIE 原始碼編譯融合 attention。每欄把 32 個 query 分給四個 worker，廣播每段 K/V；每個 worker 在 tile 上做 BF16 分塊矩陣乘法和線上 softmax，以 FP32 累積，不將 score 送回主機。保留 1,500 個 key，最後一段只遮罩額外的四個 padding key。未使用 FastFlowLM 的設計檔或派送程式。首輪裝置逾時：將宿主 DMA 的兩個 BF16 輸入改用 32-bit 傳輸字宣告，並將 K/V 複讀改成完整一個 head 的線性搬運後，才成功跑完。兩項同時修改，未單獨歸因。
+
+JFK 第 0 層真實 Q/K/V，暖機後 20 次。自製核心相對 Gufo CPU 參考 L2 誤差 **0.246%**。P50／P95 為 **138.14／138.56 ms**，同組 CPU 為 **21.46／22.54 ms**；緊接著以相同 fixture 單獨跑的 AMD 對照為 **4.70／4.93 ms**。自製版裝置派送 P50 **137.06 ms**；用相同 DMA 排程和 K/V 值固定的對照核心、保留讀寫但不算 attention，派送 P50 **7.12 ms**。這把第一個優化目標縮到 tile 算術，不將差額全算成任何單一指令。第一版只保留為可重跑的正確性基準，不接進轉錄後端。
+
+```sh
+sh bench/build_encoder_attention.sh "$IRON_VENV" "$XCLBINUTIL" "$DESIGNS"
+cmake --build "$BENCH_BUILD" --target npu_encoder_attention
+sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" \
+  "$BENCH_BUILD/npu_encoder_attention" "$FIXTURE/qkv.f32" "$DESIGNS" 20
+```
+
+原始數字在本機 `own-encoder-attn/`。發行門檻是相同 NPU 投影、CPU decoder 與音檔下，完整轉錄的 P50／P95 均可重現地領先 Gufo CPU attention，並通過雙語 FLEURS 與跨窗驗證。AMD 資產只用作額外效能對照。

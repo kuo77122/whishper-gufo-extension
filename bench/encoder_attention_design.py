@@ -1,0 +1,107 @@
+"""Generate Whisper encoder attention for the eight-column XDNA2 target."""
+
+import numpy as np
+
+from aie.dialects import aie, aiex
+from aie.extras.context import mlir_mod_ctx
+from aie.helpers.dialects.scf import _for, forever_
+
+HEADS, ROWS, WIDTH = 20, 1500, 64
+COLS, WORKERS, QUERIES, KEYS = 8, 4, 8, 32
+CHUNKS = (ROWS + KEYS - 1) // KEYS
+GROUPS = (ROWS + WORKERS * QUERIES - 1) // (WORKERS * QUERIES)
+Q = QUERIES * WIDTH
+KV = 2 * KEYS * WIDTH
+
+
+def bf16(n):
+    # Unsigned 16-bit transfer words; the core interprets their bits as BF16.
+    return np.ndarray[(n,), np.dtype[np.uint16]]
+
+
+def f32(n):
+    return np.ndarray[(n,), np.dtype[np.float32]]
+
+
+def column(col, kernel):
+    shim = aie.tile(col, 0)
+    mem = aie.tile(col, 1)
+    tiles = [aie.tile(col, row + 2) for row in range(WORKERS)]
+    incoming = aie.object_fifo(f"q{col}", shim, mem, 2, bf16(WORKERS * Q))
+    keys = aie.object_fifo(f"host_kv{col}", shim, mem, 2, bf16(KV))
+    broadcast = aie.object_fifo(f"kv{col}", mem, tiles, 2, bf16(KV))
+    outgoing = aie.object_fifo(f"o{col}", mem, shim, 2, f32(WORKERS * Q))
+    aie.object_fifo_link(keys, broadcast)
+    inputs, outputs = [], []
+    for index, tile in enumerate(tiles):
+        q = aie.object_fifo(f"q{col}_{index}", mem, tile, 2, bf16(Q))
+        out = aie.object_fifo(f"o{col}_{index}", tile, mem, 2, f32(Q))
+        inputs.append(q)
+        outputs.append(out)
+        worker(tile, q, broadcast, out, kernel)
+    offsets = [i * Q for i in range(WORKERS)]
+    aie.object_fifo_link(incoming, inputs, [], offsets)
+    aie.object_fifo_link(outputs, outgoing, offsets, [])
+    return incoming, keys, outgoing
+
+
+def worker(tile, q, kv, out, kernel):
+    begin, step, tail, finish = kernel
+    state = aie.buffer(tile, f32(Q + 2 * QUERIES))
+    consume = aie.ObjectFifoPort.Consume
+    produce = aie.ObjectFifoPort.Produce
+
+    @aie.core(tile, stack_size=0x1800)
+    def run():
+        for _ in forever_():
+            query = q.acquire(consume, 1)
+            begin(state)
+            for _ in _for(CHUNKS - 1):
+                block = kv.acquire(consume, 1)
+                step(query, block, state)
+                kv.release(consume, 1)
+            last = kv.acquire(consume, 1)
+            tail(query, last, state)
+            kv.release(consume, 1)
+            q.release(consume, 1)
+            result = out.acquire(produce, 1)
+            finish(state, result)
+            out.release(produce, 1)
+
+
+with mlir_mod_ctx() as ctx:
+
+    @aie.device(aie.AIEDevice.npu2, sym_name="whisper_encoder_attention")
+    def design():
+        file = "encoder_attention_kernels.o"
+        state = f32(Q + 2 * QUERIES)
+        kernel = (
+            aie.external_func("encoder_attention_begin", [state], link_with=file),
+            aie.external_func("encoder_attention_step", [bf16(Q), bf16(KV), state], link_with=file),
+            aie.external_func("encoder_attention_tail", [bf16(Q), bf16(KV), state], link_with=file),
+            aie.external_func("encoder_attention_finish", [state, f32(Q)], link_with=file),
+        )
+        streams = [column(col, kernel) for col in range(COLS)]
+        queries = GROUPS * WORKERS * Q
+        kv_words = KV // 2
+
+        @aiex.runtime_sequence(np.ndarray[(HEADS * queries // 2,), np.dtype[np.int32]],
+                               np.ndarray[(HEADS * CHUNKS * kv_words,), np.dtype[np.int32]],
+                               f32(HEADS * queries), sym_name="encoder_attention")
+        def transfer(q, kv, out):
+            for first in range(0, HEADS, COLS):
+                active = streams[:min(COLS, HEADS - first)]
+                for lane, (q_fifo, kv_fifo, out_fifo) in enumerate(active):
+                    head = first + lane
+                    aiex.npu_dma_memcpy_nd(out_fifo, 0, out, offsets=[0, 0, 0, head * queries],
+                                          sizes=[1, 1, 1, queries], issue_token=True)
+                    aiex.npu_dma_memcpy_nd(q_fifo, 1, q, offsets=[0, 0, 0, head * queries // 2],
+                                          sizes=[1, 1, 1, queries // 2])
+                    aiex.npu_dma_memcpy_nd(kv_fifo, 2, kv, offsets=[0, 0, 0, head * CHUNKS * kv_words],
+                                          sizes=[GROUPS, 1, 1, CHUNKS * kv_words],
+                                          strides=[0, 0, 0, 1])
+                aiex.dma_wait(*(fifo for _, _, fifo in active))
+
+    if not ctx.module.operation.verify():
+        raise RuntimeError("encoder attention AIE module failed verification")
+    print(ctx.module)
