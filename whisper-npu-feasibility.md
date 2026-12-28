@@ -602,3 +602,28 @@ HIP-enabled Gufo 可用實驗選項 `--whisper-hip`；它不需要 `--whisper-np
 純 HIP 在兩組完整 FLEURS 門檻均通過：英文 350 筆 WER **6.781%**（FP32 參考 **6.794%**），華語 349 筆 CER **7.899%**（參考 **7.915%**），繁簡統一後兩者均 **7.795%**。每筆比對均驗證兩階段 GPU provenance；台灣華語三筆與前版相同，且 CLI 的兩句 JFK 跨窗測例都保留。
 
 第一輪五檔均領先，第二輪跨窗檔的 P50、P95 反而落後；不能把第一輪當成所有級距可重現的領先。維持實驗選項，不改預設。原始 HTTP 資料為本機 `rocm-hip/pure-hip-http/`，FLEURS 為 `fleurs/{en_us,cmn_hans_cn}/pure-hip-full.json`。
+
+### 將 HIP decoder 的 cross-attention 分成六段
+
+原本每個 head 只有一個 workgroup，逐步讀完整的 1,500 個 key/value。改成每個 head 六個 workgroup，各自用 FP32 算局部最大值、指數和及 value 加權和，再依共同最大值合併。self attention 保留原本的完整 causal 視窗，不裁切 key、不變更 KV 精度。
+
+同一組 17-token、四層 fixture 以舊／新／新／舊交替跑：舊版每步 P50 **2.307–2.317 ms**，分段後為 **1.726–1.744 ms**。末步相對 FP32 L2 仍為 **1.671%**、top-1 相同；另跑 1、448 個 token 通過。純 HIP 的全量 350 筆英文及 349 筆華語，優化前後的轉錄逐字相同。
+
+**同場 HTTP 重測。** `bench/compare_whisper_backends.py` 在兩個已暖機的服務間交替送相同請求，兩組各 10 次，驗證每筆 HIP 回應的兩個模型階段都確實跑在 GPU。Vulkan v1.8.4 使用 Turbo Q5_0、`-t 8 -nf -bs 1 -bo 1`；Gufo 使用 `--whisper-hip --whisper-timestamps`。兩邊固定英文、原生時間戳和 greedy。兩組延遲 P50／P95（ms）如下：
+
+| 音檔 | HIP 第一組 | Vulkan 第一組 | HIP 第二組 | Vulkan 第二組 |
+| --- | ---: | ---: | ---: | ---: |
+| 3.0 秒 | 186／187 | 394／398 | 185／186 | 394／397 |
+| 6.4 秒 | 209／211 | 420／422 | 208／210 | 420／422 |
+| 11.0 秒 JFK | 211／213 | 427／430 | 211／213 | 427／430 |
+| 30.0 秒 | 338／340 | 740／743 | 339／341 | 740／746 |
+| 41.86 秒 | 583／584 | 849／855 | 584／586 | 849／856 |
+
+```sh
+python3 bench/compare_whisper_backends.py \
+  --hip http://127.0.0.1:18780/v1/audio/transcriptions \
+  --vulkan http://127.0.0.1:18781/inference \
+  --out split-http.jsonl "$ASSETS"/{clip3,clip6.4,jfk11,clip30,clip45}.wav
+```
+
+完整逐筆資料放在本機 `rocm-hip/split-http/paired.jsonl`；分段後的 FLEURS 儲存在 `fleurs/{en_us,cmn_hans_cn}/pure-hip-split-full.json`。

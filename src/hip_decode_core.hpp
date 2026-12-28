@@ -70,14 +70,24 @@ __global__ void add_bias(float* x,const float* a,const float* bias) {
   if(i<W)x[i]+=bias[i]+(a?a[i]:0.0f);
 }
 
-__global__ void attention(const float* q,const float* cache,int keys,float* output) {
+inline constexpr int kCrossChunk = 256;
+inline constexpr int kCrossSplits = (CROSS + kCrossChunk - 1) / kCrossChunk;
+inline constexpr int kPartialStride = D + 2;
+
+template<bool Split> __global__ void attention(const float* q,const float* cache,int keys,float* output) {
   constexpr int block=256;
   __shared__ float tmp[block];
-  __shared__ float scores[CROSS];
+  __shared__ float scores[Split ? kCrossChunk : MAX_POS];
   const int t=threadIdx.x, lane=t%32, wave=t/32, head=blockIdx.x*D;
+  if constexpr (Split) {
+    const int first = blockIdx.y * kCrossChunk;
+    cache += first * 2 * W;
+    keys = min(keys - first, kCrossChunk);
+  }
+  const float q0 = q[head+lane], q1 = q[head+lane+32];
   for(int k=wave;k<keys;k+=block/32) {
     const auto* key=cache+k*2*W+head;
-    float dot=fmaf(q[head+lane],key[lane],q[head+lane+32]*key[lane+32]);
+    float dot=fmaf(q0,key[lane],q1*key[lane+32]);
     for(int step=16;step;step/=2) dot+=__shfl_down(dot,step,32);
     if(lane==0)scores[k]=dot*0.125f;
   }
@@ -103,8 +113,33 @@ __global__ void attention(const float* q,const float* cache,int keys,float* outp
   if(t<D) {
     float out=0;
     for(int k=0;k<keys;++k)out=fmaf(scores[k],cache[k*2*W+W+head+t],out);
-    output[head+t]=out/tmp[0];
+    if constexpr (Split) {
+      const auto offset = (blockIdx.x * kCrossSplits + blockIdx.y) * kPartialStride;
+      output[offset+t] = out;
+      if (t == 0) {
+        output[offset+D] = maximum;
+        output[offset+D+1] = tmp[0];
+      }
+    } else {
+      output[head+t]=out/tmp[0];
+    }
   }
+}
+
+__global__ void merge_cross(const float* partial, float* output) {
+  const int head = blockIdx.x, channel = threadIdx.x;
+  partial += head * kCrossSplits * kPartialStride;
+  float maximum = -INFINITY;
+  for (int i = 0; i < kCrossSplits; ++i)
+    maximum = fmaxf(maximum, partial[i*kPartialStride+D]);
+  float numerator = 0, mass = 0;
+  for (int i = 0; i < kCrossSplits; ++i) {
+    const auto* shard = partial + i*kPartialStride;
+    const float correction = expf(shard[D]-maximum);
+    numerator = fmaf(shard[channel], correction, numerator);
+    mass = fmaf(shard[D+1], correction, mass);
+  }
+  output[head*D+channel] = numerator/mass;
 }
 
 struct Norm {
@@ -175,7 +210,8 @@ struct ResidentDecoder {
   std::array<std::unique_ptr<Layer>, 4> layers;
   Norm final_norm;
   Matrix vocab;
-  Device<float> x{W},tmp{W},norm{W},qkv{3*W},attn{W},hidden{F},logits{VOCAB};
+  Device<float> x{W},tmp{W},norm{W},qkv{3*W},attn{W},hidden{F},logits{VOCAB},
+                cross_partial{HEADS * kCrossSplits * kPartialStride};
   template<class Source>
   explicit ResidentDecoder(Source from)
       : queue((RequireDevice(), Stream{})), final_norm(from, "final_norm"),
@@ -193,13 +229,14 @@ struct ResidentDecoder {
       l.self_norm.run(s,x.ptr,norm.ptr);
       l.qkv.run(s,norm.ptr,qkv.ptr);
       update_self<<<10,256,0,s>>>(qkv.ptr,l.qkv_bias.ptr,l.self.ptr,pos);
-      attention<<<HEADS,256,0,s>>>(qkv.ptr,l.self.ptr,pos+1,attn.ptr);
+      attention<false><<<HEADS,256,0,s>>>(qkv.ptr,l.self.ptr,pos+1,attn.ptr);
       l.self_out.run(s,attn.ptr,tmp.ptr);
       add_bias<<<5,256,0,s>>>(x.ptr,tmp.ptr,l.self_bias.ptr);
       l.cross_norm.run(s,x.ptr,norm.ptr);
       l.cross_q.run(s,norm.ptr,qkv.ptr);
       add_bias<<<5,256,0,s>>>(qkv.ptr,nullptr,l.query_bias.ptr);
-      attention<<<HEADS,256,0,s>>>(qkv.ptr,l.cross.ptr,CROSS,attn.ptr);
+      attention<true><<<dim3(HEADS,kCrossSplits),256,0,s>>>(qkv.ptr,l.cross.ptr,CROSS,cross_partial.ptr);
+      merge_cross<<<HEADS,D,0,s>>>(cross_partial.ptr,attn.ptr);
       l.cross_out.run(s,attn.ptr,tmp.ptr);
       add_bias<<<5,256,0,s>>>(x.ptr,tmp.ptr,l.cross_bias.ptr);
       l.ffn_norm.run(s,x.ptr,norm.ptr);
