@@ -627,3 +627,20 @@ python3 bench/compare_whisper_backends.py \
 ```
 
 完整逐筆資料放在本機 `rocm-hip/split-http/paired.jsonl`；分段後的 FLEURS 儲存在 `fleurs/{en_us,cmn_hans_cn}/pure-hip-split-full.json`。
+
+**重啟驗證。** 兩個服務重啟後，另做每檔 8 次。HIP P50／P95 依序為 186／186、208／210、211／212、339／340、583／586 ms；同輪 Vulkan 為 396／398、421／424、430／432、741／749、852／856 ms。三組共 140 對請求全數由 HIP 領先，最小差距 206 ms；這不代表任意外部負載下都能維持相同幅度。熱機階段 2、3 達標；`--whisper-hip` 仍由使用者明確選用，不改預設。
+
+**冷啟動與記憶體。** 不清系統頁面快取，另起一次程序跑 JFK。HIP／Vulkan 的 CLI wall time 為 **2.32／0.42 秒**，程式回報模型載入 **1,968／143 ms**，程序累計 CPU time（user＋system）**2.30／0.24 秒**，peak RSS **513／121 MiB**。HTTP 暖機後，process RSS 為 **267／308 MiB**，`amdgpu` `fdinfo` GTT＋VRAM 約 **2,094／868 MiB**；這是各驅動的 GPU 記憶體計數，不可和 RSS 相加當作 UMA 實體用量。Gufo 宿主仍開有 `amdxdna` FD；純 GPU 選項不載入 Whisper NPU 程式，兩個 Whisper 模型階段均回報 GPU 執行。重啟及資源原始數字在本機 `rocm-hip/restart-split/`。
+
+**與 iGPU LLM 共跑。** 同一張 GPU 跑 Qwen3-4B Q4_K_M Vulkan，JFK 各模式暖機後 5 次、關閉 ASR 時間戳，與 LLM prefill 和 decode 各自實際重疊。下表的 TTFT 與 tokens/s 為 LLM 中位數；沒有使用本表判定單跑門檻。
+
+| 重疊時段 | 轉錄後端 | ASR P50／P95（ms） | LLM TTFT（ms） | LLM tokens/s |
+| --- | --- | ---: | ---: | ---: |
+| Prefill | 無 | — | 498 | 75.3 |
+| Prefill | 純 HIP | 343／345 | 641 | 75.1 |
+| Prefill | Vulkan | 823／830 | 896 | 75.5 |
+| Decode | 無 | — | 493 | 75.2 |
+| Decode | 純 HIP | 543／550 | 494 | 68.9 |
+| Decode | Vulkan | 756／821 | 494 | 61.1 |
+
+純 HIP 在這次共跑快於 Vulkan ASR，但仍拖慢同一張 iGPU 上的 LLM；優先保留 LLM 容量時，另有前述 NPU＋CPU。逐筆資料在 `rocm-hip/restart-split/coload.jsonl`（基準腳本的 `npu` 欄值在這一輪代表純 HIP，比對的是 HIP provenance）。
