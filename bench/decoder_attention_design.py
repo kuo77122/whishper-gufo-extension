@@ -115,10 +115,14 @@ def make_sequence(name, workers, chunks):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, choices=(4, 5, 8), default=4)
+    parser.add_argument("--partition-width", type=int, choices=(4, 8), default=8)
     args = parser.parse_args()
+    if args.workers > args.partition_width:
+        parser.error("the partition needs at least one column per worker")
+    target = AIEDevice.npu2_4col if args.partition_width == 4 else AIEDevice.npu2
     with mlir_mod_ctx() as ctx:
 
-        @device(AIEDevice.npu2, sym_name="decoder_attention")
+        @device(target, sym_name="decoder_attention")
         def design():
             init = external_func("whisper_attn_init", [STATE_TILE], link_with=KERNEL_OBJECT)
             chunk = external_func(

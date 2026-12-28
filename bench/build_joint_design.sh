@@ -1,13 +1,13 @@
 #!/bin/sh
 set -eu
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-  echo 'usage: sh build_joint_design.sh IRON_VENV XCLBINUTIL OUTPUT_DIR [joint|decoder_attention|decoder_attention_vector|decoder_attention_vector5|decoder_attention_vector8|decoder_attention_bf16x2]' >&2
+  echo 'usage: sh build_joint_design.sh IRON_VENV XCLBINUTIL OUTPUT_DIR [joint|decoder_attention|decoder_attention_vector|decoder_attention_vector5|decoder_attention_vector8|decoder_attention_bf16x2|decoder_attention_partition4]' >&2
   exit 2
 fi
 variant=${4:-joint}
 case $variant in
   joint) design=joint; sequences='gemm attention' ;;
-  decoder_attention|decoder_attention_vector|decoder_attention_vector5|decoder_attention_vector8|decoder_attention_bf16x2)
+  decoder_attention|decoder_attention_vector5|decoder_attention_vector8|decoder_attention_vector|decoder_attention_bf16x2|decoder_attention_partition4)
     design=decoder_attention
     sequences='self_attention cross_attention'
     chunks=2
@@ -31,11 +31,12 @@ cd "$out"
 case "$variant" in
   decoder_attention_vector[58]) set -- --workers "${variant##*vector}" ;;
   decoder_attention_bf16x2) set -- --workers 8 ;;
+  decoder_attention_partition4) set -- --partition-width 4 ;;
   *) set -- ;;
 esac
 timeout 15 "$venv/bin/python" "$src/${design}_design.py" "$@" > "$design.mlir"
 case "$variant" in
-  decoder_attention_vector*) set -- -std=c++20 -D__AIE_API_AIE_ADF_HPP__ -DWHISPER_AIE_VECTOR -I"$site/mlir_aie/include" ;;
+  decoder_attention_vector*|decoder_attention_partition4) set -- -std=c++20 -D__AIE_API_AIE_ADF_HPP__ -DWHISPER_AIE_VECTOR -I"$site/mlir_aie/include" ;;
   decoder_attention_bf16x2) set -- -std=c++20 -D__AIE_API_AIE_ADF_HPP__ -DWHISPER_AIE_VECTOR -DWHISPER_AIE_BF16X2 -I"$site/mlir_aie/include" ;;
   *) set -- ;;
 esac

@@ -12,8 +12,12 @@ if [ ! -x "$GUFO_BENCH_BINARY" ]; then
   exit 2
 fi
 shift 2
-export GUFO_BENCH_BINARY
-launcher=$(sed 's|"\$here/libexec/gufo"|"$GUFO_BENCH_BINARY"|' "$root/bin/gufo")
+GUFO_BENCH_NPU_DESIGNS=${GUFO_NPU_DESIGNS-}
+export GUFO_BENCH_BINARY GUFO_BENCH_NPU_DESIGNS
+launcher=$(sed \
+  -e 's|"\$here/libexec/gufo"|"$GUFO_BENCH_BINARY"|' \
+  -e 's|^export GUFO_NPU_DESIGNS="\$root/bin/share/gufo/npu"$|export GUFO_NPU_DESIGNS="${GUFO_BENCH_NPU_DESIGNS:-$root/bin/share/gufo/npu}"|' \
+  "$root/bin/gufo")
 case "$launcher" in
   *'"$GUFO_BENCH_BINARY" "$@"'*) ;;
   *) echo 'unexpected Gufo portable launcher; use the matching v0.45.0 archive' >&2; exit 2 ;;

@@ -277,17 +277,25 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 
 用同一套 Q8 權重、同一個位置，僅改 attention 執行裝置，再量 12 次。四層 self／cross 的輸出投影 P50 各從 **0.583／0.610 ms**（CPU attention 對照）增到 **11.463／11.479 ms**（NPU attention）；中間的 cross-Q 投影只從 0.576 增到 0.670 ms。開啟 `GUFO_NPU_PROFILE=1`，Q8 投影等待超過 1 ms 的次數從 14/325 增到 118/325。這把延遲縮小到兩套 NPU 工作交替後的等待，不能再用「Q8 矩陣本身太大」解釋；仍未量到驅動內部各階段獨立時間。
 
-### 淘汰只把 decoder 拆成兩個四欄分區
+### 拆成兩個四欄分區，仍有交替派送延遲
 
 原先只有四個 attention worker 的 xclbin 仍宣告八欄分區。另用同版 MLIR-AIE 把 attention 改成 `AIEDevice.npu2_4col`，把 Gufo Q8Gemm 設計限制為 `from_name("npu2", n_cols=4)`；Q8 主機端改為 8 條 shim 資料流，輸出步幅及解包迴圈改為四欄。以 `xclbinutil --dump-section AIE_PARTITION:JSON:...` 確認兩個 xclbin 都宣告四欄；另把可用起始欄各限制為 0（Q8Gemm）和 4（attention）重測。相同四層／第 17 個位置，各暖機後量 12 次。
 
 | 四欄 Q8Gemm 路徑 | 四層 self-out／cross-out P50 | 逐 token P50／P95 | logits 相對 L2 |
 | --- | ---: | ---: | ---: |
-| CPU attention 對照 | 0.742／0.795 ms | 11.255／11.983 ms | 1.457% |
-| 兩套四欄 NPU 設計 | 10.401／10.431 ms | 72.430／73.433 ms | 1.452% |
-| 起始欄各限制為 0／4 | 10.422／10.434 ms | 72.119／74.386 ms | 1.452% |
+| CPU attention 對照 | 0.520／0.581 ms | 7.163／7.563 ms | 1.457% |
+| 兩套四欄 NPU 設計 | 5.495／5.541 ms | 58.847／60.336 ms | 1.452% |
+| 起始欄各限制為 0／4 | 5.507／5.525 ms | 58.955／60.329 ms | 1.452% |
 
-兩份數值都正確，但這個硬體、驅動和 XRT 組合下，只限制分區寬度及起始欄並未省掉交替派送的延遲。沒有量到驅動實際配置的實體欄位，不把宣告的起始欄當成執行證明。保留八欄 BF16 分拆版本，四欄變體不納入擴充。原始輸出在本機 `partition-probe/{isolated-checked,split-checked,pinned/result}.out`。
+以上是修正重跑入口後的結果。原本 `bench/run_encoder_block.sh` 呼叫 Gufo 可攜版啟動腳本時，腳本會蓋掉 `GUFO_NPU_DESIGNS`，使四欄的宿主打包路徑實際載入發行版八欄 Q8 資產；先前約 72 ms／token 的數據作廢。重新驗證兩個資產和路徑後，四欄各自分區有減少等待，但仍落後既有八欄 BF16 分拆的 51.3 ms／token。額外限制起始欄沒有改善；沒有量到驅動真正配置的實體欄位。四欄變體不納入擴充，原始重跑輸出在本機 `partition-probe/right-{isolated,split,pinned}.out`。
+
+### Decoder 專用設計共用一個 NPU 上下文
+
+把已能各自正確運作的四欄 Gufo Q8Gemm 和四欄 decoder attention 合併為一個八欄硬體映像。Q8 編譯好的 shim／記憶體 tile 配置固定在第 0–3 欄，attention 放在第 4–7 欄，兩套派送指令可在同一個 Gufo `Program` 執行。這是 **decoder 專用**實驗，不是先前未通過數值驗證的 8×8 最小共同設計。
+
+真機跑四層、17 個連續的指定 token，保留 FP32 gates；另驗 self 快取在 1、16 和 448 keys 的邊界。17-token 暖機後 34 個樣本：末步 logits 相對 FP32 L2 **1.657%**，cross-attention P50 38.410 ms，兩次 Q8 輸出投影合計 P50 約 1.177 ms，每 token P50／P95 **45.659／46.316 ms**。共用上下文消除了輸出投影中大部分等待，但只留四欄給 attention，該算子仍比單獨八欄 BF16 慢。此輪基準與 FLEURS 品質評估共跑，不拿來當隔離負載的端到端成績。
+
+重跑 AIE 圖：用 `decoder_attention_partition4` 建出四欄 attention；用同版 Gufo Q8Gemm 設定 `COLS=4`、`n_cols=COLS` 建出 `aie.mlir` 和 `input_with_addresses.mlir`。執行 `bench/merge_decoder_design.py Q8_AIE_MLIR Q8_PLACED_MLIR ATTENTION_MLIR`，再用 `aiecc --get-xclbin --get-npu-cpp --npu-cpp-emit-dispatch-shim` 產生共同映像和派送程式。主機側的四欄 Q8 打包與借用同一個 `Program` 目前僅在本機 `partition-probe/shared` 探針，尚未接入正式 provider；不宣稱 Gufo CLI 或 HTTP 已套用這條路徑。
 
 ### 品質冒煙測試與接窗
 
