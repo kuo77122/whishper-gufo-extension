@@ -1,0 +1,183 @@
+#include "whisper_decode_policy.hpp"
+
+#include "whisper_decoder.hpp"
+#include "whisper_text.hpp"
+
+#include <gufo/ext/json.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <stdexcept>
+
+namespace whisper_turbo {
+namespace {
+std::uint32_t Control(const Tokenizer& tokenizer, std::string_view name) {
+  const auto id = tokenizer.TokenId(name);
+  if (!id || *id >= Decoder::kVocab)
+    throw std::runtime_error("missing Whisper control token " + std::string(name));
+  return *id;
+}
+
+void LoadSuppression(const gufo::json::Value& config, const char* key,
+                     std::vector<bool>& mask) {
+  const auto* values = config.find(key);
+  if (!values || !values->is_array())
+    throw std::runtime_error(std::string("invalid Whisper generation config: ") + key);
+  for (const auto& value : values->items()) {
+    const auto id = value.as_size(mask.size());
+    if (id >= mask.size())
+      throw std::runtime_error(std::string("invalid Whisper token in ") + key);
+    mask[id] = true;
+  }
+}
+}  // namespace
+
+DecodePolicy::DecodePolicy(const Tokenizer& tokenizer, const std::filesystem::path& path)
+    : tokenizer_(tokenizer), start_(Control(tokenizer, "<|startoftranscript|>")),
+      end_(Control(tokenizer, "<|endoftext|>")), transcribe_(Control(tokenizer, "<|transcribe|>")),
+      no_times_(Control(tokenizer, "<|notimestamps|>")), previous_(Control(tokenizer, "<|startofprev|>")),
+      first_time_(Control(tokenizer, "<|0.00|>")),
+      suppress_(Decoder::kVocab), suppress_first_(Decoder::kVocab) {
+  std::ifstream file(path, std::ios::binary);
+  if (!file) throw std::runtime_error("cannot open " + path.string());
+  const std::string data{std::istreambuf_iterator<char>(file), {}};
+  const auto config = gufo::json::parse(data);
+  if (config.member_size("max_length") != Decoder::kPositions ||
+      config.member_size("eos_token_id") != end_ ||
+      config.member_size("no_timestamps_token_id") != no_times_ || first_time_ + 1501 != Decoder::kVocab)
+    throw std::runtime_error("generation config does not match Whisper large-v3-turbo");
+  LoadSuppression(config, "suppress_tokens", suppress_);
+  LoadSuppression(config, "begin_suppress_tokens", suppress_first_);
+  const auto* languages = config.find("lang_to_id");
+  if (!languages || !languages->is_object() || languages->empty())
+    throw std::runtime_error("Whisper generation config lacks language IDs");
+  for (const auto& [name, value] : languages->members()) {
+    if (!name.starts_with("<|") || !name.ends_with("|>") || name.size() <= 4 ||
+        value.as_size(Decoder::kVocab) != Control(tokenizer, name))
+      throw std::runtime_error("invalid language token in Whisper generation config");
+    languages_.emplace_back(name.substr(2, name.size() - 4), static_cast<std::uint32_t>(value.as_size()));
+  }
+}
+
+DecodePolicy::Result DecodePolicy::Run(Decoder& decoder, std::string_view language,
+                                       std::string_view context, std::size_t max_tokens,
+                                       std::size_t timed_frames, const std::function<bool()>& cancelled) const {
+  Result result;
+  auto selected = languages_.end();
+  if (!language.empty()) {
+    selected = std::ranges::find(languages_, language, &decltype(languages_)::value_type::first);
+    if (selected == languages_.end()) throw std::invalid_argument("unsupported Whisper language");
+  }
+  const auto check = [&] {
+    if (cancelled && cancelled()) throw std::runtime_error("Whisper transcription cancelled");
+  };
+  std::size_t used = 0;
+  const auto prompt = tokenizer_.Encode(context);
+  if (!prompt.empty()) {
+    check();
+    decoder.Step(previous_);
+    ++used;
+    const auto tail = std::span(prompt).last(std::min(prompt.size(), std::size_t(223)));
+    for (const auto token : tail) {
+      check();
+      decoder.Step(token);
+      ++used;
+    }
+  }
+  check();
+  auto logits = decoder.Step(start_);
+  if (selected == languages_.end()) {
+    selected = std::ranges::max_element(languages_, [&](const auto& a, const auto& b) {
+      return logits[a.second] < logits[b.second];
+    });
+    if (!std::isfinite(logits[selected->second]))
+      throw std::runtime_error("non-finite Whisper language logits");
+  }
+  result.language = selected->first;
+  for (const auto control : {selected->second, transcribe_}) {
+    check();
+    logits = decoder.Step(control);
+  }
+  used += 3;
+  if (!timed_frames) {
+    check();
+    logits = decoder.Step(no_times_);
+    ++used;
+  }
+  const auto count = std::min(max_tokens, std::size_t(Decoder::kPositions) - used);
+  const auto max_time = first_time_ + static_cast<std::uint32_t>(std::min(timed_frames / 2, std::size_t(1500)));
+  auto next_time = first_time_;
+  std::size_t begin = 0, committed = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    check();
+    std::uint32_t id = 0;
+    float best = -std::numeric_limits<float>::infinity();
+    const auto last_time = i > 0 && result.tokens.back() >= first_time_;
+    const auto after_close = last_time && i > 1 && result.tokens[i - 2] < first_time_;
+    for (std::uint32_t candidate = i == 0 && timed_frames ? end_ + 1 : after_close ? end_ : 0;
+         candidate <= end_; ++candidate) {
+      if (suppress_[candidate] || (i == 0 && suppress_first_[candidate])) continue;
+      const auto score = logits[candidate];
+      if (!std::isfinite(score)) throw std::runtime_error("non-finite Whisper text logits");
+      if (score > best) {
+        id = candidate;
+        best = score;
+      }
+    }
+    if (timed_frames && (!last_time || after_close)) {
+      const auto high = i == 0 ? std::min(max_time, first_time_ + 50) : max_time;
+      if (next_time <= high) {
+        auto stamp = next_time;
+        for (auto candidate = next_time; candidate <= high; ++candidate) {
+          if (!std::isfinite(logits[candidate])) throw std::runtime_error("non-finite Whisper time logits");
+          if (logits[candidate] > logits[stamp]) stamp = candidate;
+        }
+        const float peak = logits[stamp];
+        // logsumexp(time) and max(text) share the same softmax normalization.
+        // Skip exponentials when the maximum alone already beats text.
+        double mass = 0;
+        if (peak <= best) {
+          for (auto candidate = next_time; candidate <= high; ++candidate)
+            mass += std::exp(double(logits[candidate]) - best);
+        }
+        if (peak > best || mass > 1.0) {
+          id = stamp;
+          best = peak;
+        }
+      }
+    }
+    if (!std::isfinite(best)) throw std::runtime_error("all Whisper tokens were suppressed");
+    if (id == end_) {
+      result.ended = true;
+      break;
+    }
+    if (timed_frames && id >= first_time_) {
+      const auto frame = std::size_t(id - first_time_) * 2;
+      if (i == 0 || after_close) {
+        begin = i;
+        next_time = id + 1;
+      } else {
+        const auto start_frame = std::size_t(result.tokens[begin] - first_time_) * 2;
+        auto text = tokenizer_.Decode(std::span(result.tokens).subspan(begin + 1));
+        if (!text.empty()) result.segments.push_back({start_frame, frame, std::move(text)});
+        committed = i + 1;
+        next_time = id;
+      }
+    }
+    result.tokens.push_back(id);
+    if (i + 1 < count) logits = decoder.Step(id);
+  }
+  result.advance_frames = timed_frames;
+  if (timed_frames && !result.ended && committed != 0 && result.tokens.size() > committed) {
+    // An unfinished suffix can continue in the next window; retry it from
+    // the last closed timestamp instead of publishing it twice.
+    result.advance_frames = std::size_t(result.tokens[committed - 1] - first_time_) * 2;
+    result.tokens.resize(committed);
+  }
+  result.text = tokenizer_.Decode(result.tokens);
+  return result;
+}
+}  // namespace whisper_turbo

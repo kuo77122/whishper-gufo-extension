@@ -1,0 +1,37 @@
+#pragma once
+
+#include <gufo/ext/experimental/npu.hpp>
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <span>
+
+namespace whisper_turbo {
+class Weights;
+
+class Decoder {
+ public:
+  static constexpr int kVocab = 51866;
+  static constexpr int kPositions = 448;
+
+  // The checkpoint must outlive this decoder (token embedding rows are read
+  // on demand). The design directory contains the generated decoder xclbin
+  // and its self/cross instruction streams.
+  Decoder(gufo::npu::Device& device, Weights& weights,
+          const std::filesystem::path& attention_design);
+  ~Decoder();
+  Decoder(const Decoder&) = delete;
+  Decoder& operator=(const Decoder&) = delete;
+
+  // Project and cache cross K/V for the next transcription window. Resets
+  // the causal self cache position. Input is the normalized encoder output.
+  void Prepare(std::span<const float> encoder);
+  // Append one token and return its FP32 logits, valid until the next call.
+  std::span<const float> Step(std::uint32_t token);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+}  // namespace whisper_turbo

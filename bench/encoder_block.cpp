@@ -1,0 +1,408 @@
+#include <gufo/ext/experimental/npu.hpp>
+
+#include "q8_weights.hpp"
+
+#ifdef WHISPER_BENCH_FUSED
+#include "fused_attention_kernel.hpp"
+#endif
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+namespace host = gufo::npu::host;
+using Clock = std::chrono::steady_clock;
+constexpr int kRows = 1500, kDim = 1280, kHidden = 5120, kHeads = 20;
+constexpr std::size_t kElements = std::size_t(kRows) * kDim;
+constexpr std::size_t kQkvElements = kElements * 3;
+constexpr std::size_t kHiddenElements = std::size_t(kRows) * kHidden;
+constexpr unsigned kMaxLayers = 32;
+constexpr std::size_t kPackedBytesPerLayer = std::size_t(32) << 20;
+
+std::vector<float> Read(const std::filesystem::path& dir, const char* name,
+                        std::size_t count) {
+  const auto path = dir / name;
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in || in.tellg() != static_cast<std::streamoff>(count * sizeof(float)))
+    throw std::runtime_error("missing or wrong-sized fixture: " + path.string());
+  std::vector<float> data(count);
+  in.seekg(0);
+  if (!in.read(reinterpret_cast<char*>(data.data()),
+               static_cast<std::streamsize>(count * sizeof(float))))
+    throw std::runtime_error("failed reading fixture: " + path.string());
+  return data;
+}
+
+enum Phase { kNorm1, kQkv, kAttention, kOut, kResidual, kNorm2, kFc1, kGelu,
+             kFc2, kPhaseCount };
+constexpr std::array<const char*, kPhaseCount> kNames = {
+    "norm1", "qkv_and_bias", "attention", "out_projection", "out_residual",
+    "norm2", "fc1", "gelu_and_bias", "fc2_and_residual"};
+struct Timing {
+  double wall = 0, busy = 0, fused_dispatch = 0, fused_pack = 0, fused_unpack = 0;
+  std::array<double, kPhaseCount> phase{};
+};
+
+struct Layer {
+  std::vector<float> reference, ln1w, ln1b, ln2w, ln2b, qkvb, outb, upb, downb;
+  int qkv, out, up, down;
+};
+
+double Millis(Clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+void AddBias(float* values, const float* bias, int width) {
+  host::ParallelFor(kRows, 32, [&](std::size_t begin, std::size_t end) {
+    for (std::size_t row = begin; row < end; ++row) {
+      auto* dst = values + row * width;
+      for (int i = 0; i < width; ++i) dst[i] += bias[i];
+    }
+  });
+}
+
+void AddResidual(float* values, const float* bias, const float* residual) {
+  host::ParallelFor(kRows, 32, [&](std::size_t begin, std::size_t end) {
+    for (std::size_t row = begin; row < end; ++row) {
+      auto* dst = values + row * kDim;
+      const auto* skip = residual + row * kDim;
+      for (int i = 0; i < kDim; ++i) dst[i] += bias[i] + skip[i];
+    }
+  });
+}
+
+void PrintTiming(const char* label, const Timing& t, int iterations) {
+  std::cout << label << " iterations=" << iterations << " wall_ms=" << t.wall / iterations;
+  if (t.busy > 0)
+    std::cout << " npu_busy_ms=" << t.busy / iterations
+              << " wall_minus_busy_ms=" << (t.wall - t.busy) / iterations;
+  std::cout << '\n';
+  for (std::size_t i = 0; i < kNames.size(); ++i)
+    std::cout << "  " << kNames[i] << "_ms=" << t.phase[i] / iterations << '\n';
+}
+
+double Percentile(std::vector<double>& values, double p) {
+  std::sort(values.begin(), values.end());
+  return values[static_cast<std::size_t>(std::ceil(values.size() * p)) - 1];
+}
+
+struct Samples {
+  Samples(unsigned layers, int iterations) : by_layer(layers) {
+    totals.reserve(iterations);
+    for (auto& samples : by_layer) samples.reserve(iterations);
+  }
+
+  void Add(Timing total, const std::vector<Timing>& pass) {
+    totals.push_back(total);
+    for (std::size_t i = 0; i < by_layer.size(); ++i) by_layer[i].push_back(pass[i]);
+  }
+
+  std::vector<Timing> totals;
+  std::vector<std::vector<Timing>> by_layer;
+};
+
+void Report(const char* mode, const Samples& data) {
+  const auto& samples = data.totals;
+  Timing mean;
+  for (const auto& sample : samples) {
+    mean.wall += sample.wall;
+    mean.busy += sample.busy;
+    for (std::size_t p = 0; p < kNames.size(); ++p) mean.phase[p] += sample.phase[p];
+  }
+  std::cout << "attention_mode=" << mode << '\n' << std::setprecision(3);
+  PrintTiming("warm_mean", mean, static_cast<int>(samples.size()));
+
+  std::vector<double> values(samples.size());
+  const auto report = [&](const auto& source, const char* name, auto measure) {
+    std::transform(source.begin(), source.end(), values.begin(), measure);
+    const auto p50 = Percentile(values, 0.50);
+    const auto p95 = Percentile(values, 0.95);
+    std::cout << name << "_p50_ms=" << p50 << ' ' << name << "_p95_ms=" << p95 << ' ';
+  };
+  const auto phases = [&](const auto& source) {
+    report(source, "wall", [](const Timing& t) { return t.wall; });
+    report(source, "attention", [](const Timing& t) { return t.phase[kAttention]; });
+    report(source, "out_projection", [](const Timing& t) { return t.phase[kOut]; });
+    if (source.front().busy > 0)
+      report(source, "projection_npu_busy", [](const Timing& t) { return t.busy; });
+    if (source.front().fused_dispatch > 0) {
+      report(source, "fused_dispatch_wait", [](const Timing& t) { return t.fused_dispatch; });
+      report(source, "fused_pack_to_device", [](const Timing& t) { return t.fused_pack; });
+      report(source, "fused_from_device_unpack", [](const Timing& t) { return t.fused_unpack; });
+    }
+    std::cout << '\n';
+  };
+  phases(samples);
+  if (data.by_layer.size() > 1) {
+    for (std::size_t i = 0; i < data.by_layer.size(); ++i) {
+      std::cout << "attention_mode=" << mode << " layer=" << i << ' ';
+      phases(data.by_layer[i]);
+    }
+  }
+}
+
+bool Verify(const char* mode, std::string_view output, const std::vector<float>& reference,
+            const std::vector<float>& result) {
+  double error2 = 0, ref2 = 0, got2 = 0, dot = 0;
+  for (std::size_t i = 0; i < kElements; ++i) {
+    const double expected = reference[i], actual = result[i], diff = actual - expected;
+    error2 += diff * diff; ref2 += expected * expected;
+    got2 += actual * actual; dot += actual * expected;
+  }
+  const double relative_l2 = std::sqrt(error2 / ref2);
+  const double cosine = dot / std::sqrt(ref2 * got2);
+  std::cout << std::setprecision(8) << "attention_mode=" << mode << ' ' << output
+            << " relative_l2=" << relative_l2 << " cosine=" << cosine << '\n';
+  return relative_l2 < 0.06 && cosine > 0.995;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+#ifdef WHISPER_BENCH_FUSED
+    if (argc < 5 || argc > 6)
+      throw std::runtime_error("usage: encoder_block_fused FIXTURE_DIR ITERATIONS POOL_SHARES XCLBIN [LAYERS]");
+    static_assert(kRows == whisper_bench::kRows && kDim == whisper_bench::kWidth &&
+                  kHeads == whisper_bench::kHeads);
+#else
+    if (argc < 2 || argc > 4)
+      throw std::runtime_error("usage: encoder_block FIXTURE_DIR [ITERATIONS [POOL_SHARES]]");
+#endif
+    const auto positive = [](std::string_view s, const char* name) {
+      unsigned value = 0;
+      const auto result = std::from_chars(s.data(), s.data() + s.size(), value);
+      if (result.ec != std::errc{} || result.ptr != s.data() + s.size() ||
+          value == 0 || value > static_cast<unsigned>(std::numeric_limits<int>::max()))
+        throw std::runtime_error(std::string(name) + " must be a positive integer");
+      return value;
+    };
+    const int iterations = argc > 2 ? static_cast<int>(positive(argv[2], "iterations")) : 20;
+    const unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned pools = argc > 3 ? positive(argv[3], "pool shares") :
+                                      (hardware - 1) / 8 + 1;
+    const unsigned layer_count = argc > 5 ? positive(argv[5], "layers") : 1;
+    if (layer_count > kMaxLayers)
+      throw std::runtime_error("Whisper Turbo has at most 32 encoder layers");
+    if (pools > hardware)
+      throw std::runtime_error("pool shares exceed the number of hardware threads");
+    if constexpr (std::endian::native != std::endian::little)
+      throw std::runtime_error("fixture requires a little-endian host");
+    static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
+    const auto setup = Clock::now();
+    const std::filesystem::path dir(argv[1]);
+    const auto x = Read(dir, "x.f32", kElements);
+
+    // BfpGemm captures this environment variable at construction, before Open.
+    if (setenv("GUFO_NPU_PROFILE", "1", 1) != 0)
+      throw std::runtime_error("could not enable GUFO_NPU_PROFILE");
+    host::SharePool pool(0, pools);
+    auto device = gufo::npu::Device::Open();
+    const char* requested = std::getenv("WHISPER_BENCH_ENCODER_PROJECTION");
+    const bool use_q8 = requested && std::string_view(requested) == "q8";
+    if (requested && !use_q8 && std::string_view(requested) != "bfp")
+      throw std::runtime_error("WHISPER_BENCH_ENCODER_PROJECTION must be bfp or q8");
+    const auto arena_bytes = kPackedBytesPerLayer * std::max(2u, layer_count) * (use_q8 ? 2 : 1);
+    std::optional<gufo::npu::BfpGemm> gemm;
+    std::optional<gufo::npu::Q8Gemm> q8;
+    if (use_q8)
+      q8.emplace(gufo::npu::Q8Gemm::Open(device, gufo::npu::FindDesign("q8gemm"), arena_bytes));
+    else
+      gemm.emplace(gufo::npu::BfpGemm::Open(device, gufo::npu::FindDesign("bfpgemm"), arena_bytes));
+    const auto project = [&](int id, const float* input, float* output) {
+      if (q8) q8->Run(id, input, kRows, output);
+      else gemm->Run(id, input, kRows, output);
+    };
+    std::vector<Layer> layers;
+    layers.reserve(layer_count);
+    for (unsigned i = 0; i < layer_count; ++i) {
+      const auto path = i == 0 ? dir : dir / ("layer_" + std::to_string(i));
+      const auto upload = [&](const char* name, int n, int k) {
+        auto weights = Read(path, name, std::size_t(n) * k);
+        return q8 ? whisper_bench::UploadQ8(*q8, n, k, weights) : gemm->Upload(n, k, weights);
+      };
+      layers.push_back({
+          Read(path, "y.f32", kElements),
+          Read(path, "ln1_w.f32", kDim), Read(path, "ln1_b.f32", kDim),
+          Read(path, "ln2_w.f32", kDim), Read(path, "ln2_b.f32", kDim),
+          Read(path, "qkv_b.f32", 3 * kDim), Read(path, "out_b.f32", kDim),
+          Read(path, "up_b.f32", kHidden), Read(path, "down_b.f32", kDim),
+          upload("qkv_w.f32", 3 * kDim, kDim), upload("out_w.f32", kDim, kDim),
+          upload("up_w.f32", kHidden, kDim), upload("down_w.f32", kDim, kHidden)});
+    }
+    std::cout << std::fixed << std::setprecision(3)
+              << "device=" << device.name() << " host_threads=" << host::Threads()
+              << " pool_shares=" << pools << " layers=" << layer_count
+              << " projections=" << (q8 ? "q8" : "bfp")
+              << " arena_allocated_bytes=" << arena_bytes;
+    if (gemm) std::cout << " arena_used_bytes=" << gemm->arena_used();
+    std::cout << '\n';
+
+    std::vector<float> norm(kElements), qkvbuf(kQkvElements), attention(kElements),
+        state(kElements), hidden(kHiddenElements), result(kElements);
+    const host::KeyRange all_keys = [](std::size_t, std::size_t* begin, std::size_t* end) {
+      *begin = 0; *end = kRows;
+    };
+    const host::AttentionArgs args{qkvbuf.data(), 3 * kDim,
+        qkvbuf.data() + kDim, 3 * kDim, qkvbuf.data() + 2 * kDim, 3 * kDim,
+        attention.data(), kDim, kRows, kHeads, kHeads, 64, 64, 1.0f / 8.0f};
+    const auto cpu_attention = [&](Timing&) { host::Attention(args, all_keys); };
+#ifdef WHISPER_BENCH_FUSED
+    const whisper_bench::FusedAttentionPlan plan(argv[4]);
+    whisper_bench::FusedAttention fused(plan);
+    const auto fused_attention = [&](Timing& timing) {
+      const auto t = fused.Run(qkvbuf.data(), attention.data());
+      timing.fused_dispatch = t.run_ms;
+      timing.fused_pack = t.pack_to_ms;
+      timing.fused_unpack = t.from_unpack_ms;
+    };
+#endif
+
+    const auto run_layer = [&](const Layer& layer, const float* input, auto run_attention) {
+      Timing timing;
+      if (gemm) (void)gemm->TakeBusyMs();
+      const auto whole = Clock::now();
+      auto section = Clock::now();
+      const auto mark = [&](Phase phase) {
+        timing.phase[phase] += Millis(section);
+        section = Clock::now();
+      };
+      host::LayerNormRows(input, norm.data(), kRows, kDim, layer.ln1w.data(), layer.ln1b.data(), 1e-5f);
+      mark(kNorm1);
+      project(layer.qkv, norm.data(), qkvbuf.data());
+      AddBias(qkvbuf.data(), layer.qkvb.data(), 3 * kDim);
+      mark(kQkv);
+      run_attention(timing);
+      mark(kAttention);
+      project(layer.out, attention.data(), state.data());
+      mark(kOut);
+      AddResidual(state.data(), layer.outb.data(), input);
+      mark(kResidual);
+      host::LayerNormRows(state.data(), norm.data(), kRows, kDim, layer.ln2w.data(), layer.ln2b.data(), 1e-5f);
+      mark(kNorm2);
+      project(layer.up, norm.data(), hidden.data());
+      mark(kFc1);
+      host::ActivateRows(hidden.data(), kRows, kHidden, layer.upb.data(), host::Activation::kGeluErf);
+      mark(kGelu);
+      // The input skip has been consumed; result can now overwrite the prior layer's output.
+      project(layer.down, hidden.data(), result.data());
+      AddResidual(result.data(), layer.downb.data(), state.data());
+      mark(kFc2);
+      timing.wall = Millis(whole);
+      if (gemm) {
+        timing.busy = gemm->TakeBusyMs();
+        if (!(timing.busy > 0.0))
+          throw std::runtime_error("NPU busy profiling reported no projection dispatch evidence");
+      }
+      return timing;
+    };
+    const bool complete_encoder = layer_count == kMaxLayers;
+    const auto encoder_reference = complete_encoder ? Read(dir, "encoder.f32", kElements)
+                                                    : std::vector<float>{};
+    const auto encoder_norm_w = complete_encoder ? Read(dir, "encoder_norm_w.f32", kDim)
+                                                 : std::vector<float>{};
+    const auto encoder_norm_b = complete_encoder ? Read(dir, "encoder_norm_b.f32", kDim)
+                                                 : std::vector<float>{};
+    const auto verify_output = [&](const char* mode) {
+      return complete_encoder
+          ? Verify(mode, "output=encoder_norm", encoder_reference, norm)
+          : Verify(mode, "layer=" + std::to_string(layer_count - 1), layers.back().reference, result);
+    };
+    std::cout << "setup_ms=" << Millis(setup) << '\n';
+    std::vector<Timing> layer_pass(layer_count);
+    bool verified = true;
+    const auto pass = [&](auto run_attention, const char* verify_mode = nullptr) {
+      const auto start = Clock::now();
+      Timing total;
+      const float* input = x.data();
+      for (unsigned i = 0; i < layer_count; ++i) {
+        const auto& layer = layers[i];
+        const auto t = run_layer(layer, input, run_attention);
+        layer_pass[i] = t;
+        total.busy += t.busy;
+        total.fused_dispatch += t.fused_dispatch;
+        total.fused_pack += t.fused_pack;
+        total.fused_unpack += t.fused_unpack;
+        for (std::size_t p = 0; p < kNames.size(); ++p) total.phase[p] += t.phase[p];
+        if (verify_mode && !Verify(verify_mode, "layer=" + std::to_string(i), layer.reference, result))
+          verified = false;
+        input = result.data();
+      }
+      if (complete_encoder) {
+        host::LayerNormRows(result.data(), norm.data(), kRows, kDim,
+                            encoder_norm_w.data(), encoder_norm_b.data(), 1e-5f);
+        if (verify_mode && !verify_output(verify_mode)) verified = false;
+      }
+      total.wall = Millis(start);
+      return total;
+    };
+    pass(cpu_attention, "cpu");
+#ifdef WHISPER_BENCH_FUSED
+    fused.PoisonOutput();
+    pass(fused_attention, "fused");
+    fused.VerifyWrites();
+#endif
+    if (!verified)
+      throw std::runtime_error("at least one layer failed FP32 validation; timing skipped");
+    PrintTiming("warmup_cpu_attention_stack", pass(cpu_attention), 1);
+    Samples cpu_samples(layer_count, iterations);
+    const auto record = [&](Samples& samples, auto run_attention) {
+      const auto timing = pass(run_attention);
+      samples.Add(timing, layer_pass);
+    };
+#ifdef WHISPER_BENCH_FUSED
+    PrintTiming("warmup_fused_attention_stack", pass(fused_attention), 1);
+    Samples fused_samples(layer_count, iterations);
+    for (int i = 0; i < iterations; ++i) {
+      if (i % 2 == 0) {
+        record(cpu_samples, cpu_attention);
+        record(fused_samples, fused_attention);
+      } else {
+        record(fused_samples, fused_attention);
+        record(cpu_samples, cpu_attention);
+      }
+    }
+    if (!verify_output(iterations % 2 == 0 ? "cpu" : "fused"))
+      throw std::runtime_error("timed output failed FP32 validation");
+    Report("cpu", cpu_samples);
+    Report("fused", fused_samples);
+
+    // Reuse the fused stack's last-layer QKV, buffers, and contexts, but stop dispatching GEMMs.
+    // This is a scheduling comparison, not a direct measurement of switch overhead.
+    if (iterations % 2 == 0) pass(fused_attention);
+    fused.Run(qkvbuf.data(), attention.data());
+    std::vector<double> hot_dispatch;
+    hot_dispatch.reserve(iterations);
+    for (int i = 0; i < iterations; ++i)
+      hot_dispatch.push_back(fused.Run(qkvbuf.data(), attention.data()).run_ms);
+    const auto hot_p50 = Percentile(hot_dispatch, 0.50);
+    const auto hot_p95 = Percentile(hot_dispatch, 0.95);
+    std::cout << "fused_without_gemm_dispatch_wait_p50_ms=" << hot_p50
+              << " fused_without_gemm_dispatch_wait_p95_ms=" << hot_p95 << '\n';
+#else
+    for (int i = 0; i < iterations; ++i) record(cpu_samples, cpu_attention);
+    if (!verify_output("cpu"))
+      throw std::runtime_error("timed output failed FP32 validation");
+    Report("cpu", cpu_samples);
+#endif
+    return 0;
+  } catch (const std::exception& e) {
+    std::cerr << "encoder_block: " << e.what() << '\n';
+    return 1;
+  }
+}

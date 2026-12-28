@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Compare Whisper transcriptions on a pinned FLEURS locale and test split."""
+
+import argparse
+import csv
+import json
+import re
+import secrets
+import statistics
+import subprocess
+import time
+import unicodedata
+import urllib.request
+from pathlib import Path
+
+
+REVISION = "70bb2e84b976b7e960aa89f1c648e09c59f894dd"
+LOCALES = {"en_us": ("en", "wer"), "cmn_hans_cn": ("zh", "cer")}
+
+
+def load_split(path):
+    rows = {}
+    with path.open(encoding="utf-8", newline="") as source:
+        for row in csv.reader(source, delimiter="\t", quoting=csv.QUOTE_NONE):
+            if len(row) < 3 or not row[0] or Path(row[1]).name != row[1] or not row[1].endswith(".wav"):
+                raise ValueError(f"invalid FLEURS row {row!r}")
+            # Match cohere-transcribe-gufo-extension: first recording per sentence ID.
+            rows.setdefault(row[0], (row[1], row[2]))
+    if not rows:
+        raise ValueError("empty FLEURS split")
+    return rows
+
+
+def normalize(text, metric):
+    text = unicodedata.normalize("NFC", re.sub(r"\([^)]*\)|（[^）]*）", "", text)).lower()
+    if metric == "wer":
+        return "".join(c if unicodedata.category(c)[0] in "LNM" else " " for c in text).split()
+    return [c for c in text if unicodedata.category(c)[0] in "LN"]
+
+
+def distance(ref, hyp):
+    row = list(range(len(hyp) + 1))
+    for i, left in enumerate(ref, 1):
+        last, row = row, [i]
+        for j, right in enumerate(hyp, 1):
+            row.append(min(last[j] + 1, row[-1] + 1, last[j - 1] + (left != right)))
+    return row[-1]
+
+
+def score(rows, predictions, metric, convert=None):
+    refs = [row[1] for row in rows.values()]
+    hyps = [predictions[key] for key in rows]
+    if convert:
+        lines = [text.replace("\n", " ").replace("\r", " ") for text in refs + hyps]
+        converted = subprocess.run(convert, input="\n".join(lines) + "\n", encoding="utf-8",
+                                   check=True, stdout=subprocess.PIPE).stdout.split("\n")
+        if len(converted) != len(lines) + 1 or converted[-1]:
+            raise ValueError("converter must return one line per input line")
+        refs, hyps = converted[:len(rows)], converted[len(rows):-1]
+    edits = units = 0
+    for ref, hyp in zip(refs, hyps, strict=True):
+        ref, hyp = normalize(ref, metric), normalize(hyp, metric)
+        units += len(ref)
+        edits += distance(ref, hyp)
+    if not units:
+        raise ValueError("no scoreable units in references")
+    return 100 * edits / units
+
+
+def transcribe(url, language, model, path, timeout):
+    boundary = secrets.token_hex(16)
+    fields = {"model": model, "language": language, "response_format": "verbose_json"}
+    body = "".join(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'
+                   for key, value in fields.items())
+    body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+             'filename="audio.wav"\r\nContent-Type: audio/wav\r\n\r\n')
+    request = urllib.request.Request(
+        url.rstrip("/") + "/v1/audio/transcriptions",
+        data=body.encode() + path.read_bytes() + f"\r\n--{boundary}--\r\n".encode(),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+def percentiles(times):
+    ordered = sorted(times)
+    p95_index = (95 * len(ordered) + 99) // 100 - 1
+    return {"p50_ms": statistics.median(ordered), "p95_ms": ordered[p95_index]}
+
+
+def input_rows(args):
+    split = load_split(args.tsv)
+    rows = dict(list(split.items())[:args.limit]) if args.limit else split
+    for path, _ in rows.values():
+        if not (args.audio / path).is_file():
+            raise FileNotFoundError(args.audio / path)
+    return split, rows
+
+
+def save_run(args, split, records):
+    result = {"revision": REVISION, "split": "test", "locale": args.locale,
+              "complete": len(records) == len(split), "records": records}
+    args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"clips": len(records), "complete": result["complete"],
+                      **percentiles([item["ms"] for item in records.values()])}))
+
+
+def run(args):
+    split, rows = input_rows(args)
+    language, _ = LOCALES[args.locale]
+    for path, _ in list(rows.values())[:args.warmup]:
+        transcribe(args.url, language, args.model, args.audio / path, args.timeout)
+    records = {}
+    for key, (path, _) in rows.items():
+        start = time.perf_counter()
+        response = transcribe(args.url, language, args.model, args.audio / path, args.timeout)
+        elapsed = (time.perf_counter() - start) * 1000
+        if args.require_npu:
+            for stage in ("audio_encoder", "text_decoder"):
+                info = response.get("inference_provenance", {}).get(stage, {})
+                if (info.get("device_type") != "npu" or info.get("execution_verified") is not True
+                        or info.get("cpu_fallback") is not False):
+                    raise ValueError(f"sentence {key}: missing verified NPU execution for {stage}")
+        records[key] = {"file": path, "text": response["text"], "ms": elapsed}
+    save_run(args, split, records)
+
+
+def reference(args):
+    # An evaluation-only dependency; the Gufo extension does not import Whisper or Torch.
+    import whisper
+
+    split, rows = input_rows(args)
+    language, _ = LOCALES[args.locale]
+    model = whisper.load_model("turbo", device=args.device, download_root=str(args.cache))
+    records = {}
+    for key, (path, _) in rows.items():
+        start = time.perf_counter()
+        response = model.transcribe(str(args.audio / path), language=language, task="transcribe",
+                                    temperature=0, beam_size=1, fp16=False, sample_len=256,
+                                    condition_on_previous_text=False, without_timestamps=True,
+                                    no_speech_threshold=None, verbose=None)
+        records[key] = {"file": path, "text": response["text"], "ms": (time.perf_counter() - start) * 1000}
+    save_run(args, split, records)
+
+
+def load_predictions(path, rows, locale, subset):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (data["revision"], data["split"], data["locale"]) != (REVISION, "test", locale):
+        raise ValueError(f"wrong dataset identity in {path}")
+    preds = data["records"]
+    if (not subset and (not data["complete"] or set(preds) != set(rows))) or not preds or not preds.keys() <= rows.keys():
+        raise ValueError(f"wrong sentence set in {path}")
+    for key, record in preds.items():
+        if record["file"] != rows[key][0] or not isinstance(record["text"], str):
+            raise ValueError(f"invalid prediction for {key} in {path}")
+    return {key: record["text"] for key, record in preds.items()}
+
+
+def compare(args):
+    _, metric = LOCALES[args.locale]
+    rows = load_split(args.tsv)
+    candidate = load_predictions(args.candidate, rows, args.locale, args.subset)
+    reference = load_predictions(args.reference, rows, args.locale, args.subset)
+    if candidate.keys() != reference.keys():
+        raise ValueError("both backends must score exactly the same recordings")
+    rows = {key: rows[key] for key in candidate}
+    cand_score, ref_score = (score(rows, preds, metric) for preds in (candidate, reference))
+    delta = cand_score - ref_score
+    result = {"clips": len(rows), "metric": metric, "whisper_turbo_pct": cand_score,
+              "openai_reference_pct": ref_score, "delta_pp": delta,
+              "passed": None if args.subset else delta <= 0.5}
+    if args.locale == "cmn_hans_cn":
+        if not args.converter and not args.subset:
+            raise ValueError("full Mandarin evaluation requires --converter for unified-script CER")
+        if args.converter:
+            cand, ref = (score(rows, preds, metric, args.converter) for preds in (candidate, reference))
+            result["unified_script_cer"] = {"whisper_turbo_pct": cand, "openai_reference_pct": ref}
+    print(json.dumps(result))
+    return 1 if result["passed"] is False else 0
+
+
+def main():
+    root = argparse.ArgumentParser(description=__doc__)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--locale", choices=LOCALES, required=True)
+    common.add_argument("--tsv", type=Path, required=True)
+    inputs = argparse.ArgumentParser(add_help=False)
+    inputs.add_argument("--audio", type=Path, required=True)
+    inputs.add_argument("--out", type=Path, required=True)
+    inputs.add_argument("--limit", type=int, default=0, help="smoke test only; 0 runs the entire split")
+    commands = root.add_subparsers(dest="command", required=True)
+    collect = commands.add_parser("run", parents=[common, inputs], help="record HTTP transcripts and wall times")
+    collect.add_argument("--url", default="http://127.0.0.1:8080")
+    collect.add_argument("--model", default="whisper-large-v3-turbo")
+    collect.add_argument("--warmup", type=int, default=10)
+    collect.add_argument("--timeout", type=float, default=60)
+    collect.add_argument("--require-npu", action="store_true")
+    baseline = commands.add_parser("reference", parents=[common, inputs], help="record OpenAI Whisper Turbo FP32")
+    baseline.add_argument("--cache", type=Path, required=True, help="local directory for the official checkpoint")
+    baseline.add_argument("--device", default="cpu")
+    evaluate = commands.add_parser("compare", parents=[common], help="compare against separate OpenAI predictions")
+    evaluate.add_argument("--candidate", type=Path, required=True)
+    evaluate.add_argument("--reference", type=Path, required=True)
+    evaluate.add_argument("--converter", nargs="+", help="command converting each stdin line to simplified Chinese")
+    evaluate.add_argument("--subset", action="store_true", help="score a matching smoke subset without a pass verdict")
+    args = root.parse_args()
+    if args.command == "compare":
+        return compare(args)
+    if args.limit < 0:
+        root.error("--limit must be nonnegative")
+    if args.command == "reference":
+        return reference(args)
+    if args.warmup < 0 or args.timeout <= 0:
+        root.error("--warmup must be nonnegative; --timeout must be positive")
+    return run(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

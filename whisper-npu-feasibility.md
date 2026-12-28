@@ -1,0 +1,300 @@
+# Whisper large-v3-turbo 在 Gufo／AMD XDNA 2 的可行性
+
+**大目標：讓 Gufo 原生的 Whisper Turbo 擴充在 Strix Halo 上以 XDNA 2 跑 encoder 與 decoder 的主要模型運算，端到端追平並力求超過同機 whisper.cpp Vulkan，同時讓 iGPU 可留給其他工作。** 優先沿用 Gufo 的 NPU 核心、權重池和派送；現成路徑不夠快時，再做專用核心。CPU 負責音訊前處理、tokenizer、取樣、解碼控制與服務，不默默接手主要模型運算。whisper.cpp、FastFlowLM、FlexML、ONNX Runtime 和 Python 都不是正式推論相依；部署仍需 Gufo、XRT、Linux `amdxdna`、韌體與匹配的 NPU 核心。
+
+本評估以 Linux／Strix Halo 為目標，對照 Gufo v0.45.0、whisper.cpp、OpenAI／AMD 模型檔和本機 Cohere extension。Gufo v0.45.0 未內建 Whisper；本專案的 `whisper_turbo` provider 已能從 CLI／HTTP 以 NPU 轉錄，尚未達正式品質和速度門檻。Gufo 內建 Qwen3-ASR 的 [`--npu`](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/models/qwen3-asr.md#on-the-npu) 不適用於 Whisper 權重。
+
+ 如果只要求在 NPU 上提供 Whisper Turbo 的轉錄 API，不一定要由 Gufo 載入，可以先採用 [FastFlowLM 的獨立服務](https://fastflowlm.com/docs/models/whisper/)。它使用自己的 [Turbo NPU 套件](https://huggingface.co/FastFlowLM/Whisper-V3-Turbo-NPU2)，不是 Gufo extension。[官方基準](https://fastflowlm.com/docs/benchmarks/whisper_results/)明列編碼器與逐 token 解碼器都用 NPU（仍有 CPU 步驟），在 Strix Halo 上量得 606 ms／編碼視窗、20.0 ms／解碼 token，6.4 秒片段端到端 1.16 秒。這是同機比較的基準，不是 Gufo 版的預測。Lemonade 的[套件支援矩陣](https://lemonade-server.ai/docs/dev/backends-reference/#support-matrix)把 Linux XDNA2 列在 FastFlowLM、`whispercpp:npu` 列在 Windows；這是 Lemonade 的發行範圍，不等於上游 whisper.cpp 不支援 Linux。
+
+whisper.cpp Vulkan 和 FastFlowLM 只用於同機速度對照，不屬於原生擴充的建置或執行相依。
+
+## Gufo 原生架構
+
+Gufo 的 [ASR probe](https://github.com/gufo-org/gufo/blob/v0.45.0/src/ext/runtime.cpp#L162-L169) 取第一個匹配，[模組載入器](https://github.com/gufo-org/gufo/blob/v0.45.0/src/ext/extension_host/extension_modules.cpp#L116-L138) 會拒絕同能力的重複 artifact key／model ID。擴充用獨立 provider ID，只認 Turbo 的設定及權重，不認其他 Whisper 變體。唯一需要對 Gufo 暴露的執行接點是 `AsrRunner`。
+
+Cohere 已證明獨立 Gufo extension 可以把編碼器的權重矩陣交給 XDNA 2、CPU 做 attention 與其他算子，並以 CPU AVX-512 VNNI 跑 int8 逐 token 解碼。作者在 Linux／Ryzen AI Max+ PRO 395 上，對 270 筆平均 12.8 秒的韓文 FLEURS 錄音，量到 HTTP 延遲中位數 0.43 秒、CPU 時間中位數 0.49 秒；這是 [Cohere／Gufo v0.42.0 的實測](https://github.com/mminggmmingg/cohere-transcribe-gufo-extension#results)，不是 Whisper 預測值。
+
+| 階段 | 可沿用 | Whisper 需要新實作 |
+| --- | --- | --- |
+| 載入與服務 | manifest、模型鎖定檔、[`AsrRunner`](https://github.com/gufo-org/gufo/blob/v0.45.0/src/ext/asr.hpp)、CLI／HTTP、取消、Gufo [JSON／safetensors 讀取](https://github.com/gufo-org/gufo/blob/v0.45.0/include/gufo/ext/safetensors.hpp) | 精確辨識 Turbo checkpoint；FP16 按矩陣轉成浮點數後打包，不能把 FP16 位元直接讀成 BF16，不複製整份模型 |
+| 前處理 | Gufo [音訊解碼](https://github.com/gufo-org/gufo/blob/v0.45.0/include/gufo/ext/audio.hpp)及[重採樣](https://github.com/gufo-org/gufo/blob/v0.45.0/include/gufo/ext/experimental/audio_resample.hpp)；HTTP 已給 16 kHz mono PCM 就不重採樣 | 參考 [Qwen3-ASR 的 128-bin Whisper 式 log-mel](https://github.com/gufo-org/gufo/blob/v0.45.0/src/models/qwen3_asr/audio.cpp#L336-L404)，移植必要算式並保留授權，不連結 Qwen 模型內部介面。補零與切窗順序以 OpenAI 為準 |
+| 編碼 | `BfpGemm` 常駐 QKV／輸出投影／FFN；既有 [Gufo 主機算子](https://github.com/gufo-org/gufo/blob/v0.45.0/src/platform/npu/host_ops.hpp)可用於 CPU 對照 | 兩層 Conv1d、位置編碼與 32 層資料流；交付路徑的 attention 在 NPU 上跑，AMD 預編譯核心是已量測的實驗對照 |
+| 解碼 | 參考 Gufo 內建模型及 extensions 的 NPU 派送、權重常駐和 KV cache 做法；逐 token 真機測完才選核心 | 四層 decoder 的 self-attention、cross-attention、投影、FFN 和詞彙表投影在 NPU 上跑；CPU 負責 Whisper byte-level BPE、控制 token 和取樣。448 個文字位置包含提示 |
+| 長音訊與時間戳 | Gufo 服務、段落結果欄位、取消與計時 | Whisper 的語言偵測、靜音判斷、跨視窗提示與 timestamp token 規則。首版只做原生段落時間戳，先不做需要 cross-attention 權重和 DTW 的字級對齊 |
+
+維度與行為來自 [Turbo config](https://huggingface.co/openai/whisper-large-v3-turbo/raw/main/config.json)、OpenAI 的[音訊前處理](https://github.com/openai/whisper/blob/main/whisper/audio.py)、[模型結構](https://github.com/openai/whisper/blob/main/whisper/model.py)、[長音訊轉錄](https://github.com/openai/whisper/blob/main/whisper/transcribe.py)與[字級時間戳](https://github.com/openai/whisper/blob/main/whisper/timing.py)。Turbo 不當成語音翻譯模型使用，見 [OpenAI 的說明](https://github.com/openai/whisper#command-line-usage)。
+
+ **最大的效能風險是固定 30 秒視窗，不是權重放不下。** 參考路徑補齊到 3,000 個 mel frames，兩層卷積輸出 1,500 列；Cohere 的編碼器是每 80 ms 一列，平均 12.8 秒約 160 列。Whisper 權重較小（[OpenAI 列 809M](https://github.com/openai/whisper#available-models-and-languages)，[FP16 檔約 1.62 GB](https://huggingface.co/openai/whisper-large-v3-turbo/tree/main)），但短音檔仍會走完整視窗。CPU 的全域 attention 隨序列長度平方成長；主機打包、取回結果、快取同步與 NPU 派送也會消耗時間。不要直接裁掉 padding 當成無損最佳化；那會改變參與 attention 的位置，須另跑品質測試。
+
+原生路線先測整個 encoder block，不只測單一 GEMM。用 `M=1500`、`K/N=1280/3840`、`1280/1280`、`1280/5120`、`5120/1280` 覆蓋 QKV、輸出投影和兩個 FFN，分開計 NPU busy time、打包／同步、CPU attention。把 BFP16 誤差、GGML／CPU decoder 量化誤差分開驗證。Gufo v0.45.0 的 [`BfpGemm`](https://github.com/gufo-org/gufo/blob/v0.45.0/src/platform/npu/bfp_gemm.hpp) 適用多列矩陣，將列切成 512 或 128 的批次，輸出按 1,024 分組；初版用現有核心，不先做自製 NPU 核心。固定 [`experimental/npu.hpp`](https://github.com/gufo-org/gufo/blob/v0.45.0/include/gufo/ext/experimental/npu.hpp) 的已驗證 Gufo 版本，確認 XRT、NPU 核心資產和 memlock。若 CPU attention 佔主要時間，再評估資料留在 NPU 的融合核心；Gufo 的 [Qwen3-ASR 語音 encoder](https://github.com/gufo-org/gufo/blob/main/src/models/qwen3_asr/npu/audio_encoder.cpp) 是不同模型的參考，不是可直接替換的實作。
+
+## 與 Radeon 8060S 的公開基準
+
+| 平台與後端 | 音訊 | 轉錄時間 |
+| --- | ---: | ---: |
+| [Strix Halo XDNA 2／FastFlowLM](https://fastflowlm.com/docs/benchmarks/whisper_results/) | 6.4 秒 | 1.16 秒 |
+| [Radeon 8060S／Mauna Vulkan](https://github.com/liberation-data/mauna/blob/main/bench/results.md#2026-12-09t2209z-whisper-large-v3-turbo-vulkan)，熱機 5 次 p50 | 3.0 秒英文、8.9 秒義大利文 | 分別為 0.768 秒、0.959 秒 |
+| [Radeon 8060S／whisper.cpp Vulkan Q5_0](https://www.reddit.com/r/StrixHalo/comments/1t5dk9s/flm_on_strix_halo_linux_where_i_think_the_npu_fits/) | 約 11 秒 JFK | 0.511 秒（whisper.cpp 計時） |
+
+三組皆為 Turbo，但不是同一段音訊、權重格式或計時方式。與 1.16 秒相比，這些 GPU 紀錄少約 0.20–0.65 秒，不能當成同一段 6.4 秒錄音的硬體差值。同一篇 JFK 測試約 2.50 秒的 NPU 數字來自舊版 FastFlowLM 0.9.40，以 HTTP 請求計時，也不能視為新版 NPU 慢 5 倍。
+
+## 本機 Radeon 8060S 與 XDNA 2 同檔比較
+
+Ryzen AI MAX+ 395，平台電源模式 `performance`。iGPU 使用 Lemonade 發行的 whisper.cpp v1.8.4、Vulkan RADV、Turbo Q5_0，設定 8 個 CPU 執行緒，日誌確認 `Vulkan0`；NPU 使用 FastFlowLM v1.0.16 獨立 ASR（`Whisper-V3-Turbo-NPU2`／`model.q4nx`，`--pmode performance`）。重新登入後，直接由 memlock `unlimited` 的 shell 啟動 NPU 服務。兩者各用同一批音檔、英文、`verbose_json`；每檔暖機一次，再量連續 20 次 loopback HTTP 完整回應，不含模型載入。JFK 為 [whisper.cpp 的 `jfk.wav`](https://github.com/ggml-org/whisper.cpp/blob/v1.9.6/samples/jfk.wav)，其他是同段本機合成英文語音的不同長度。
+
+| 音檔 | Vulkan P50／P95 | FastFlowLM NPU P50／P95 | iGPU 速度倍率（NPU P50 ÷ iGPU P50） |
+| --- | ---: | ---: | ---: |
+| 3.0 秒 | 374／376 ms | 822／907 ms | 2.20× |
+| 6.4 秒 | 400／404 ms | 1,358／1,388 ms | 3.40× |
+| 11.0 秒 JFK | 407／410 ms | 1,202／1,210 ms | 2.95× |
+| 30.0 秒 | 714／722 ms | 3,469／3,491 ms | 4.86× |
+| 41.86 秒 | 826／831 ms | 5,219／5,246 ms | 6.32× |
+
+兩邊各 100 次皆回傳非空轉錄，同檔在同一後端的 20 次文字一致；兩個後端的文字忽略空白後只有 6.4 秒測例出現末尾省略號差異。Vulkan 固定溫度 0、停用提高溫度重試；NPU 保留預設策略，日誌顯示這批沒有重解碼。兩者量化、視窗推進、token 數及推論實作不完全相同，倍率是**整個轉錄路徑**，不是硬體算力倍率。GPU 測試前後讀值 45°C／60°C，NPU 測試前後 GPU 讀值 46°C／46°C；未刻意共跑 LLM，不能推論共跑效能。
+
+**JFK 是與舊公開測試最直接的對照。** 這次同檔熱機 HTTP 中位數是 0.407 秒對 1.202 秒，約 2.95×，不是舊文的約 4.9×；不能把所有差距都歸因於版本，因為舊文也混用了引擎計時與 HTTP。FastFlowLM 在 JFK 的編碼中位數約 576 ms（含約 205 ms 的 encoder attention），日誌記 31 個 decoder steps。30.0 與 41.86 秒測例都跑兩個編碼視窗及 115／152 個 decoder steps；即使加速編碼，也不能忽略長音檔的逐 token 成本。若只求單獨轉錄延遲，現成 iGPU 路徑先當優先選項；NPU 移植的價值須另以 iGPU 跑 LLM 時的共跑吞吐驗證。
+
+## Gufo 原生：Whisper Turbo 編碼器第 0 層
+
+使用同一段 11 秒 `jfk.wav`、OpenAI checkpoint `41f01f3` 的原始權重。以 NumPy 計算 log-mel、卷積、位置編碼及獨立 FP32 參考結果，再把 `1,500 × 1,280` 的輸入交給 Gufo v0.45.0 的 `BfpGemm` 和 CPU 算子。只算**已載入權重的第 0 層**：含 attention、FFN、正規化及殘差，不含音訊前端、其餘 31 層或文字解碼。
+
+| Gufo CPU pool 執行緒 | 整層 P50 | 整層 P95 | CPU attention 平均 | 四個 NPU 投影忙碌時間 P50 |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 50.93 ms | 58.37 ms | 42.81 ms | 4.04 ms |
+| 16 | 31.80 ms | 37.09 ms | 24.37 ms | 3.65 ms |
+| 32 | 26.57 ms | 27.85 ms | 18.67 ms | 3.83 ms |
+
+Strix Halo、`performance`，每組熱機後量 20 次。32 執行緒下，Gufo 日誌的四個投影合計平均打包 1.00 ms、NPU 3.86 ms、解包 1.91 ms；不是整層 wall time 減去 NPU busy time 的差額。三組的參考相對 L2 都是 1.40%，cosine 0.999902；這只驗證單層數值，不能代替整模型 CER/WER。CPU attention 在 32 執行緒組仍約占整層平均 70%，先優化 attention／資料佈局，再決定是否擴寫或搬移 decoder。不拿一層時間乘 32 當成完整 encoder 的實測。
+
+重跑入口：`bench/prepare_encoder_fixture.py` 使用官方 safetensors、16 kHz PCM16 WAV 和 OpenAI `mel_filters.npz` 產生 fixture；`bench/CMakeLists.txt` 指定 `GUFO_SOURCE_DIR` 和 `GUFO_PORTABLE_DIR` 為同版 Gufo 來源及發行包，編譯 `encoder_block`；`bench/run_encoder_block.sh` 使用發行包既有的 XRT 環境。NumPy 僅用於離線參考，不與原生執行檔連結。
+
+## Gufo 原生：20 heads 全域 attention
+
+以 JFK 第 0 層投影後的同一組 Q/K/V，比較 Gufo CPU `host::Attention` 與 Gufo v0.45.0 `BfpGemm` 的非因果 attention。每 head 為 1,500 個 query、1,500 個 key、維度 64，沒有縮短音訊窗。NPU 路徑含 Q/K/V 打包、NPU `QKᵀ`、CPU BF16 softmax、NPU `PV`、寫回 FP32；兩邊都不把共用的 QKV 投影算進去。Strix Halo／`performance`、Gufo CPU pool 32 執行緒，每組暖機後交錯量 20 次 CPU 與 20 次 NPU 路徑。
+
+| 每批 heads | CPU P50／P95 | NPU 路徑 P50／P95 | NPU 路徑 P50 減少 |
+| ---: | ---: | ---: | ---: |
+| 4 | 19.98／20.88 ms | 19.74／20.11 ms | 1.2% |
+| 10 | 20.87／21.94 ms | 17.94／18.41 ms | 14.0% |
+| 20 | 20.98／22.10 ms | 17.56／17.95 ms | 16.3% |
+
+20 heads 同批時，平均打包／準備 2.17 ms、`QKᵀ` 7.26 ms、CPU softmax 1.82 ms、`PV` 6.36 ms；兩次 NPU 投影的 busy time 合計約 8.56 ms。其餘約一半是主機工作及往返，不能全歸因於傳輸。這個路徑以主機端 BF16 暫存 20 × 1,500 × 1,500 個 score，約 90 MB。各分組對 CPU attention 的相對 L2 皆為 0.529%、cosine 0.999986；另實測 7-head 分組的非整除尾批與拒絕 21-head 分組。
+
+`bench/attention.cpp` 由同一個 CMake 專案的 `attention` 目標建置，沿用 `bench/run_encoder_block.sh` 啟動。結果支持把全域 attention 移到 NPU，但通用雙 GEMM 只省約 3.42 ms／層；若要大幅改善，下一個候選是讓 `QKᵀ → softmax → PV` 不必把整張 score 矩陣寫回主機的融合核心。這不是完整 encoder 或轉錄的速度。
+
+## XDNA 2：Whisper 融合 attention
+
+**同輸入下，融合核心把 attention 的熱機 P50 從 17.501 ms 降到 4.379 ms，約 4.0×。** 使用 FastFlowLM v1.0.16 隨附的 AMD `encoder_attn.xclbin`，由 Gufo v0.45.0 發行包的 XRT 直接執行，不啟動 FastFlowLM，也未透過 Gufo 的 NPU 派送介面。兩個執行檔各用同一份 JFK 第 0 層 FP32 Q/K/V、32 個 CPU 執行緒與 20 次熱機量測；各自與 CPU 參考交錯執行。維度是 20 heads × 64、1,500 個有效位置；融合核心補到 1,536 列並遮罩額外的 key。
+
+| 路徑 | P50 | P95 | 對 CPU 的相對 L2 |
+| --- | ---: | ---: | ---: |
+| Gufo CPU（融合組內） | 21.122 ms | 22.017 ms | 參考 |
+| Gufo 雙 GEMM＋CPU softmax | 17.501 ms | 18.028 ms | 0.508% |
+| AMD 融合核心＋XRT | 4.379 ms | 4.904 ms | 0.340% |
+
+融合組分段 P50：BF16 打包與同步到裝置 0.449 ms，派送與等待 3.767 ms，同步回主機與解包 0.164 ms。這條路徑不把約 90 MB 的 score 搬回主機。數值驗證只涵蓋這組 attention 輸出，不等於轉錄品質驗證。
+
+`bench/prepare_encoder_fixture.py --save-qkv` 輸出共用的 `qkv.f32`。`bench/CMakeLists.txt` 的選用 `fused_attention` 目標需要 `AMD_FLM_SOURCE_DIR`、與可攜版配對的 `XRT_INCLUDE_DIR`（含生成的版本標頭）、`XRT_COREUTIL_LIBRARY` 和 UUID 開發標頭；組譯器只用來生成派送用 ELF，不連結 FastFlowLM 推論引擎。`fused_attention` 的 `--check` 不開啟 NPU，可先驗證輸入和 ELF。
+
+這組只量 attention，不含 QKV／輸出投影、FFN 或解碼；不能把 4.0× 當成整體加速。
+
+## XDNA 2：融合 attention 接進第 0 層
+
+**融合 attention 把整層熱機 P50 從 27.36 ms 降到 16.54 ms（1.65×，少 39.5%）。** 同一個程序保留 Gufo `BfpGemm` 的 QKV、輸出投影和 FFN，交替量 CPU attention 與 AMD 融合 attention；兩條路徑共用權重、輸入和 32 執行緒 CPU pool。JFK 第 0 層、`performance`，三輪各量每路徑 30 次，表列各輪分位數的中位數，不含權重載入或裝置初始化。
+
+| 路徑 | 整層 P50／P95 | Attention P50 | 對 FP32 整層輸出的相對 L2 |
+| --- | ---: | ---: | ---: |
+| Gufo 投影＋CPU attention | 27.362／28.413 ms | 19.608 ms | 1.397% |
+| Gufo 投影＋AMD 融合 attention | 16.542／17.121 ms | 6.930 ms | 1.413% |
+
+融合派送＋等待 P50 在整層內為 6.326 ms；用相同 QKV 和緩衝區連跑融合核心、不派送 GEMM 時為 3.700 ms。融合後的 Gufo 輸出投影也從 1.126 ms 增至 3.324 ms。這些是交替執行時觀察到的延遲差，不是驅動單獨量出的上下文切換時間。整層數值均通過參考誤差驗證；融合版 cosine 為 0.99990018。
+
+重跑使用 `encoder_block_fused FIXTURE_DIR 30 1 XCLBIN`，透過原有 `bench/run_encoder_block.sh` 啟動；`1` 是 pool shares，在這台機器上使用 32 個執行緒。結果支持優先處理融合核心與投影的派送切換，再驗多層延遲；不能由第 0 層推定其餘 31 層或完整轉錄的加速。
+
+## XDNA 2：連續四層（第 0–3 層）
+
+**整段 P50 由 115.177 ms 降到 65.717 ms，約 1.75×。** 沿用 JFK、OpenAI `41f01f3` checkpoint、Gufo v0.45.0 與 AMD v1.0.16 融合核心。各層載入自己的權重，上一層的實際輸出直接餵下一層。同一程序交錯跑兩條路徑，Strix Halo／`performance`、32 個 CPU 執行緒，三輪各 30 次／路徑。下表是各輪分位數的中位數。
+
+| 路徑 | 四層 P50 | 四層 P95 | 第 3 層輸出對 FP32 的相對 L2 |
+| --- | ---: | ---: | ---: |
+| Gufo 投影＋CPU attention | 115.177 ms | 194.571 ms | 1.845% |
+| Gufo 投影＋AMD 融合 attention | 65.717 ms | 93.415 ms | 1.862% |
+
+三輪配對 P50 加速分別為 **1.86×／1.75×／1.74×**。絕對延遲波動較大：CPU 組 P95 為 115.697–199.213 ms，融合組為 66.519–93.582 ms。測試期間主機另有使用者工作負載，可能影響尾延遲；未做受控對照，不能確認原因或把 P95 當穩定上限。兩條路徑四層都通過 FP32 檢查；融合組各層相對 L2 為 1.413%、1.570%、1.798%、1.862%。
+
+- **派送差值四層都有。** 各層融合派送＋等待 P50 為 6.278–6.289 ms；同一程序拿最後一層 QKV 連跑融合、不派送 GEMM 時為 3.680 ms。每層輸出投影 P50 也從 1.185–1.207 ms 增至 3.280–3.304 ms。這是共存時的延遲差，不是純上下文切換時間。
+- **搬運與記憶體。** 四層 BF16 打包＋送出 P50 為 1.810 ms，取回＋解包為 0.689 ms。準備時間 213.231 ms，不計入熱機；Gufo 權重池用 119.25 MiB（配置 128 MiB），整個測試程序峰值 RSS 中位數約 473 MiB，不等於 NPU 專用記憶體用量。
+
+重跑：用 `bench/prepare_encoder_fixture.py --layers 4` 產生資料；由 `bench/run_encoder_block.sh` 啟動 `encoder_block_fused FIXTURE_DIR 30 1 XCLBIN 4`。記錄依專案第 0 層慣例從 0 編號。
+
+## XDNA 2：連續八層（第 0–7 層）
+
+**整段 P50 由 292.276 ms 降到 147.455 ms，約 1.98×。** 硬體、版本、JFK 輸入、CPU 執行緒數與四層相同，改用八組原始權重；前四層 FP32 參考與四層實驗逐位元一致。同一程序交錯量三輪，每輪每條路徑 30 次。表列各輪分位數的中位數。
+
+| 路徑 | 八層 P50 | 八層 P95 | 第 7 層輸出對 FP32 的相對 L2 |
+| --- | ---: | ---: | ---: |
+| Gufo 投影＋CPU attention | 292.276 ms | 320.712 ms | 1.641% |
+| Gufo 投影＋AMD 融合 attention | 147.455 ms | 156.313 ms | 1.655% |
+
+三輪配對 P50 加速為 **2.07×／1.96×／1.68×**，CPU 組 P95 為 315.974–331.458 ms，融合組為 154.722–175.858 ms。測試沒有隔離背景工作，輪前後的主機一分鐘負載平均為 2.15–12.67，包含基準本身；不據此歸因，也不把四層與八層的絕對時間當受控擴展曲線。三輪共 48 個逐層數值檢查全通過，融合組最大相對 L2 為 1.877%（第 4 層），末層降到 1.655%。
+
+- **派送差值八層都看得到。** 各層融合派送＋等待 P50 為 6.781–6.947 ms；最後一層的同一份 QKV 單獨連跑則為 3.999 ms。每層輸出投影也從 1.215–1.251 ms 增至 3.640–3.725 ms。這是交替執行時的額外延遲，不是單獨量出的上下文切換成本。
+- **搬運與記憶體。** 八層 BF16 打包＋送出 P50 為 4.022 ms，取回＋解包為 1.558 ms。準備時間 233.154 ms，不計入熱機。Gufo 權重池用約 238.5 MiB（配置 256 MiB），程序峰值 RSS 中位數約 631 MiB。
+
+重跑：將四層資料生成指令的 `--layers 4` 改成 `--layers 8` 並寫到新目錄，再用 `bench/run_encoder_block.sh` 啟動 `encoder_block_fused FIXTURE_DIR 30 1 XCLBIN 8`。原始輸出、投影日誌及負載摘要分別留在本機測試目錄的 `stack8-{1,2,3}.{stdout,stderr,meta}`。
+
+## XDNA 2：共用 NPU 上下文探針
+
+**現有 Gufo BfpGemm 與 AMD 融合 attention 的預編譯資產，不能直接靠 XRT 登記或追加設定來共用上下文。** 假設是：兩者都使用八欄、也都匯出 `MLIR_AIE`，也許能在不改核心的情況下共用。使用原始資產、Gufo v0.45.0 隨附的 XRT（`06c43a7`）和 AMD v1.0.16；探針只開啟上下文、登記設計並嘗試設定，不提交跨設計的 NPU 工作。
+
+| 不變更原始資產的測法 | 真機結果 |
+| --- | --- |
+| 比較三個載入映像（PDI） | `bfpgemm`、`bfpgemm_s`、`encoder_attn` 各自有不同 PDI；同為八欄和 `MLIR_AIE` 不代表相容。 |
+| 在 Gufo 上下文建立後，於同一裝置登記 attention xclbin | 兩個 Gufo GEMM 上下文仍回報各自原本的 xclbin UUID。登記第二個設計沒有改變現有上下文。 |
+| 把 attention 的指令 ELF 交給兩個 Gufo 上下文的 `add_config` | 兩者皆回 `ELF is missing xrt configuration info`。它是控制指令，不是包含配置資訊的完整 ELF。 |
+| 對照：把同一個指令 ELF 綁到 attention 自己的上下文 | 開啟核心成功。另重跑原有八層路徑、每組 2 次，兩組仍通過 FP32 參考驗證。 |
+
+重跑：建置 `context_probe`，用 `bench/run_encoder_block.sh` 啟動 `context_probe ATTENTION_XCLBIN BFPGEMM_XCLBIN BFPGEMM_S_XCLBIN`。原始輸出留在本機測試目錄的 `context-probe.log`。
+
+**淘汰只改宿主端綁定的做法。** 這不否定重新編譯後共用上下文；要證明那條路，先做一份相容的 AIE 配置，讓一個小型 GEMM 和 attention 片段在同一上下文交替派送，用同一份 GEMM 權重緩衝區並驗證輸出。通過後再跑原本的八層對照。不要把這次的設定拒絕解讀成已量到效能收益。
+
+## 優化決策紀錄
+
+| 實驗 | 想驗證的問題 | 結果如何改變決策 |
+| --- | --- | --- |
+| 同機跑 Vulkan 與 FastFlowLM | NPU 轉錄是否已比 iGPU 快？ | 沒有。保留 Vulkan 當端到端速度基準，不把 FastFlowLM 的差距直接歸因於硬體。 |
+| Gufo 單層：NPU 投影＋CPU attention | 單層的主要瓶頸在哪？ | CPU attention 佔大頭，先優化編碼器，不先改 decoder。 |
+| Gufo 雙 GEMM＋CPU softmax | 沿用現有核心能否快速解決瓶頸？ | 有收益，但分數矩陣的主機往返仍在。保留為低相依對照，不當首選。 |
+| AMD 融合核心，獨立跑 | 不把分數矩陣搬回主機，收益有多大？ | 收益夠大，值得接進整層。AMD 核心是實驗對照，不等於決定採為正式相依。 |
+| AMD 融合核心，接進單層 | 換核心及同步後，整層還能省多少？ | 整層仍明顯加速；下一步要確認交替派送的差值是否每層重複發生。 |
+| 連跑第 0–3 層 | 加速能否保住？派送差值和數值誤差會不會累積？ | 三輪都加速且逐層通過數值檢查；每一層都觀察到交替派送的額外延遲，優先查派送。 |
+| 連跑第 0–7 層 | 加速和派送差值是否維持到八層？ | 三輪都加速、八層皆有派送差值，數值誤差沒有持續上升。保留八層當下一輪優化基準。 |
+| 原始資產的上下文探針 | 只改 XRT 綁定能否共用上下文？ | 不能直接共用；八層仍以原路徑為對照。 |
+| 重新編譯的最小共同設計 | 單一上下文能否交替跑 GEMM 與 attention，且兩邊都正確？ | 建置通過，首筆真機 GEMM 正確，但 attention 未通過。先暫停，不列為第一階段交付門檻。 |
+
+**下一輪效能比較**不改量化、遮罩、工作執行緒或權重格式，避免混入其他變因。只有收益高於多輪波動且保住 P95 與數值品質才留下。要比較四層、八層或 32 層的擴展性，另排隔離背景負載的量測，再做同檔 Vulkan 端到端比較。
+
+每次實驗追加：假設、程式與權重版本、硬體設定、重跑入口、對照組、P50／P95、數值誤差和保留／淘汰理由。沒有變快的方案也記；未量到的整體速度不從單層外推。
+
+## NPU 解碼：可沿用的設計
+
+Gufo 的 [`Qwen3Decoder::Start`／`Wait`](https://github.com/gufo-org/gufo/blob/v0.45.0/src/families/qwen/npu/qwen3_decoder.cpp#L389-L475) 是逐 token 派送的參考：權重和 KV 狀態跨 token 常駐，輸入和結果以範圍同步，等待 NPU 時可在主機生成下一個位置的指令。不能直接把它當 Whisper decoder，因為 Whisper 另有對 encoder 輸出的 cross-attention，正規化、活化及位置編碼也不同。
+
+[Cohere extension 的 `Decoder::Run`／`Step`](https://github.com/kuo77122/cohere-transcribe-gufo-extension/blob/main/src/model.cpp#L474-L565) 示範每窗先投影 cross-K/V，再由各步重用；沿用這個資料流，不沿用它的 CPU decoder 作交付路徑。Whisper 單 token 先量常駐權重的 Gufo `Q8Gemm` 基準，再換上獨立 NPU self-attention／cross-attention；兩者用相同逐元素參考值。若獨立派送太慢，才考慮像 Gufo 的 Qwen 設計一樣合併整步。詞彙表投影另計，不把它藏在 token 取樣時間內。
+
+### 單 token：Gufo Q8Gemm 投影基準
+
+`prepare_encoder_fixture.py --layers 32 --reference-only` 產生 JFK 的完整 FP32 encoder 輸出；`prepare_decoder_fixture.py CHECKPOINT ENCODER_F32 OUTDIR` 用英文轉錄提示 `[50258, 50259, 50360, 50364]` 產生第 0 層參考。最後一個 token 的測試從三筆已快取的 self-K/V 開始，cross-K/V 有 1,500 筆。用 `bench/run_encoder_block.sh` 啟動 `decoder_step FIXTURE_DIR 30`；`--check FIXTURE_DIR` 可離線驗證資料。Strix Halo、Gufo v0.45.0、權重常駐，暖機後量 30 次。
+
+| 階段 | P50 | P95 |
+| --- | ---: | ---: |
+| Block 0（Gufo Q8Gemm 投影；CPU attention／正規化／GELU） | 1.328 ms | 1.421 ms |
+| 詞彙表投影（51,866 logits，依第 0 層輸出） | 1.638 ms | 1.662 ms |
+| Block 0＋詞彙表投影 | 2.970 ms | 3.065 ms |
+
+相對 FP32 L2 誤差：block 0 輸出 0.258%、新增 K/V 0.075%、投影 logits 0.165%。Gufo 日誌確認有 NPU 派送；投影的 wall time 包含打包、同步及等待。這組保留為對照，不是 NPU decoder 交付，也不是四層 decoder 的逐 token 延遲。詞彙表投影與一整個 block 同量級，後續效能比較必須單列。
+
+### 單 token：NPU attention 真機
+
+同一份 block 0 fixture、兩條 Gufo 指令流（四筆 self K/V、1,500 筆 cross K/V），cross K/V 上傳一次。Q8Gemm 和 attention 仍是不同上下文。其餘 LayerNorm、GELU、殘差和 KV 寫入在 CPU；量測不是完整模型。暖機後各量 30 次。
+
+| Attention 路徑 | Self P50 | Cross P50 | Block 0＋詞彙表投影 P50／P95 |
+| --- | ---: | ---: | ---: |
+| CPU，供對照 | 0.011 ms | 0.079 ms | 2.970／3.065 ms |
+| AIE 純量 FP32 | 0.976 ms | 76.069 ms | 87.817／88.765 ms |
+| AIE 向量乘加 FP32 | 0.610 ms | 9.901 ms | 18.262／18.577 ms |
+
+向量版的 self／cross-attention 相對誤差分別為 `1.29e-7`／`1.32e-6`（同一組 Q/K/V 的 Gufo CPU 參考），block 輸出相對 FP32 誤差為 0.258%，新增 K/V 為 0.075%，詞彙表投影為 0.165%。純量版有數值參考價值，不採為交付路徑。向量版將 cross-attention 降約 7.7 倍，但仍有 9.899 ms 在派送與等待，並未達端到端速度目標。下一個效能實驗才考慮原生 BF16 MAC、常駐快取與合併派送；不以 CPU attention 較快為由改交付目標。
+
+重跑：用 Gufo 固定的 MLIR-AIE 1.4.5、Peano `81af12b7`，執行 `sh bench/build_joint_design.sh IRON_VENV XCLBINUTIL OUTPUT_DIR decoder_attention_vector`。由 `bench/run_encoder_block.sh` 啟動 `decoder_step FIXTURE_DIR 30 OUTPUT_DIR`。純量與向量冷建置分別約 1.47 秒、3.02 秒（不含工具鏈安裝）。
+
+另試過把 softmax 的指數近似也換成向量多項式。建置通過，但首筆真機 self-attention 出現非有限值，未進入效能量測；已撤除這個變體，保留向量乘加搭配純量指數的版本。尚未定位非有限值的根因。
+
+### 四層 decoder：同一個 token，含完整詞彙表投影
+
+`prepare_decoder_fixture.py ... --layers 4` 產生四層 FP32 因果前綴和各層 cross-K/V。`decoder_step FIXTURE_DIR 20 OUTPUT_DIR 4 4` 跑四層 NPU 投影與向量 attention，四份 cross-K/V 跨迭代常駐；以 `-` 取代 `OUTPUT_DIR` 是 CPU attention 對照。Encoder 輸出及前綴的 K/V 由獨立 FP32 參考預算，只重複量同一 token，尚未實作連續生成。
+
+| 路徑 | 四層＋詞彙表 P50／P95 | 對 FP32 的 logits 相對 L2 |
+| --- | ---: | ---: |
+| Gufo Q8Gemm＋CPU attention | 7.370／7.578 ms | 0.317% |
+| Gufo Q8Gemm＋向量 NPU attention | 68.237／69.680 ms | 0.315% |
+
+NPU 四層輸出、各層新增 K/V 和 logits 都通過檢查。四層 cross-attention 合計 P50 39.626 ms；其餘延遲包含兩種 NPU 核心的交替派送及 CPU 算子。共用 attention 設計另編出 28 條 self 指令流加一條 cross 指令流，真機驗證 1、16、17、448 個 self keys；17 keys 為四層測例。首段、跨 DMA chunk 和最大位置均通過，不能由固定 token 測例推定連續生成品質。
+
+加上 `--sequence` 後，從空的 self-K/V 開始依序餵固定 token，四層各持有一個 NPU cache buffer，每步只同步新增的 K/V。4 和 17 token 的末步 logits 相對 FP32 誤差分別為 0.272% 和 1.656%，通過逐層與詞彙表驗證；17 token 的 34 個熱機步 P50／P95 為 67.643／68.818 ms，四層 self 快取打包與同步合計 P50 0.033 ms。這證明真機能跨 token 重用快取並跨過第 16 個位置的指令流邊界，尚未驗證逐步取樣或完整轉錄。
+
+### 32 層 encoder 數值預檢
+
+沿用原始 JFK 輸入和 Gufo 投影。兩條路徑都跑完數值預檢，但未達既有 6% 相對 L2 門檻，因此跳過效能計時。
+
+| 路徑 | 第 19 層相對 L2 | 第 20 層相對 L2 | 第 31 層相對 L2 | 最終 LayerNorm 後相對 L2 |
+| --- | ---: | ---: | ---: | ---: |
+| CPU attention | 1.05% | 9.68% | 11.92% | 24.91% |
+| 融合 attention | 1.10% | 19.78% | 20.35% | 23.80% |
+
+只跑第 20 層、改餵第 19 層的 FP32 輸出時，CPU／融合 attention 分別為 0.817%／1.284%，皆通過。誤差會在逐層傳遞時被放大，不能把失敗歸因於第 20 層的融合 attention。Decoder 的首輪基準採獨立的 32 層 FP32 encoder 輸出，不混入這組誤差。
+
+對照實驗只把同一套 encoder 投影從 BFP 換成 Gufo Q8，其他設定不變。CPU attention 路徑的最終正規化輸出相對誤差從 24.91% 降到 **3.01%**，通過數值門檻；融合 attention 路徑從 23.80% 降到 **9.10%**，仍未通過。這證明投影精度有影響，但只改投影不夠。用 `WHISPER_BENCH_ENCODER_PROJECTION=q8` 重跑可重現此對照。Q8 在孤立第 20 層的單次熱機延遲約 187 ms（含 CPU attention），保留為精度診斷工具，不採作全層加速方案。
+
+### 接上原始音訊、模型權重、CLI 和 HTTP
+
+用固定版 `openai/whisper-large-v3-turbo` 的原始 FP16 safetensors，透過 Gufo 讀取，啟動時只打包 NPU 使用的權重。正式路徑的兩層卷積、32 層 encoder 投影／FFN 和四層 decoder cross-K/V 投影用 Gufo BfpGemm；四層 decoder 的逐 token 投影／FFN 及詞彙表用 Gufo Q8Gemm。Encoder attention 用 AMD 融合設計（XRT），decoder attention 用本專案的 AIE 設計（Gufo NPU API）。CPU 仍負責音訊解碼、重採樣、log-mel、im2col、LayerNorm、偏置、殘差、GELU、快取排版和選詞；**不是投影或 attention 的 CPU fallback**。推論不啟動 FastFlowLM；目前 encoder 仍需另外提供 AMD xclbin 及對應的 ELF。
+
+| 測例 | 重點 | 結果 |
+| --- | --- | --- |
+| 32 層 encoder，從 JFK 原始音訊進入 | 32 次融合 attention；輸出全部有限 | 最終相對 FP32 L2 **23.31%**；仍未過 6% 內部預檢 |
+| 四層 decoder，FP32 encoder 輸入重新投影 cross K/V | 兩次新窗各從空 self cache 走四個提示 token | 兩次 logits 相同；相對 FP32 L2 **0.558%** |
+| JFK，模型自行生成 | 從音訊到 EOS，26 個文字 token | 完整 JFK 句子；單次 2.595 s，不含載入，encoder＋mel 0.537 s、decoder 2.058 s（含 cross K/V 0.017 s） |
+| Gufo CLI／HTTP，向量 4-worker | Gufo v0.45.0；同一個 11 秒 JFK | 正確完整句子；CLI 2.712 s（不含載入 1.945 s），HTTP 2.703 s（單次，不是 P50／P95） |
+
+CLI JSON 和 HTTP `verbose_json` 都回報 `NPU Strix Halo`，encoder／decoder 均 `execution_verified=true` 且 `cpu_fallback=false`。一次 JFK 正確不代表 FLEURS WER／CER 過關。預設仍是 30 秒切窗的純文字；`--whisper-timestamps` 啟用模型原生段落時間戳，並在長音訊重讀未確認的窗尾，避免固定切點吃掉字。
+
+用 `GUFO_EXTENSION_DIRS` 指定專案位置、`GUFO_EXTENSIONS=whisper_turbo` 建置 Gufo，並讓 `--whisper-npu-designs` 指向設計目錄。該目錄包含 decoder 指令流和 xclbin、AMD 的 `encoder_attn.xclbin`，以及 `fused_attention --export-elf encoder_attn.xclbin encoder_attn.elf` 匯出的 ELF。CLI 使用 `gufo transcribe --model MODEL_DIR --whisper-npu-designs DESIGNS --language en --format json jfk.wav`。HTTP 用相同兩個模型選項啟動 `gufo serve asr`，再將 WAV POST 到 `/v1/audio/transcriptions`。
+
+### Decoder attention：增加平行欄位
+
+同一輪對照 4-worker（每欄 5 個 head）和 5-worker（每欄 4 個 head）。兩個設計都在真機跑四層、17 token、34 個暖機後量測步，末步相對 FP32 logits L2 同為 **1.656%**。
+
+| 欄位 | 四層 cross-attention P50／P95 | 每 token P50／P95 |
+| --- | ---: | ---: |
+| 4 | 40.194／45.297 ms | 72.623／78.023 ms |
+| 5 | 35.065／36.830 ms | 67.252／69.489 ms |
+
+使用 `decoder_attention_vector5` 參數建置 5-worker 變體。資料格式不變、可替換原本的指令流與 xclbin；只測得單輪固定 token 的改善，未以此宣稱端到端提速。
+
+後續同輪 4／5／8 欄的 cross-attention P50 分別為 **39.556／32.214／25.380 ms**，每 token P50 為 **67.311／60.106／55.476 ms**，末步 L2 同為 1.656%。8 欄各處理 2 或 3 個 head，使用 `decoder_attention_vector8` 建置。
+
+### Decoder attention：分拆 BF16，保留 FP32 softmax
+
+`decoder_attention_bf16x2` 把每個 K/V 值先分成 BF16 高位與 BF16 殘差，再讓 AIE 以三次原生 BF16 乘加逼近 FP32 乘積；不增加 DMA 位元組數，softmax 和累加仍用 FP32。用預設 AIE stack 時首筆 self-attention 出現非有限值；只提高 tile stack 至 4 KiB 就通過數值檢查。這個結果不回溯證明先前的向量指數實驗或最小共同設計也出於同一原因。
+
+| 8 欄，四層、17 個依序輸入的 token | 四層 cross-attention P50／P95 | 每 token P50／P95 | 末步 logits 相對 L2 |
+| --- | ---: | ---: | ---: |
+| FP32 乘加 | 25.783／26.637 ms | 55.012／56.300 ms | 1.656% |
+| BF16 高位＋殘差 | 22.472／23.907 ms | 51.322／53.506 ms | 1.660% |
+
+BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔 HTTP 暖機一次後各量 5 次，FP32 8 欄 P50／P95 為 2.182／2.184 秒，BF16 分拆 8 欄為 **2.091／2.094 秒**。不同輪的同機舊基準：FastFlowLM 1.202／1.210 秒、Vulkan 0.407／0.410 秒；目前 JFK 中位數仍分別慢約 **1.74×／5.14×**，沒有通過速度門檻。四層的 cross-attention 和兩種 attention 後緊接的單列輸出投影，再次是最大的成本；後者合計約 20.3 ms／token。這是交替執行時看到的延遲，還不能全部算成切換成本。
+
+用同一套 Q8 權重、同一個位置，僅改 attention 執行裝置，再量 12 次。四層 self／cross 的輸出投影 P50 各從 **0.583／0.610 ms**（CPU attention 對照）增到 **11.463／11.479 ms**（NPU attention）；中間的 cross-Q 投影只從 0.576 增到 0.670 ms。開啟 `GUFO_NPU_PROFILE=1`，Q8 投影等待超過 1 ms 的次數從 14/325 增到 118/325。這把延遲縮小到兩套 NPU 工作交替後的等待，不能再用「Q8 矩陣本身太大」解釋；仍未量到驅動內部各階段獨立時間。
+
+### 品質冒煙測試與接窗
+
+- [FLEURS 固定版 `70bb2e8`](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd)：沿用 Cohere 的選檔方式，每個句子 ID 取 `test.tsv` 第一筆。去重後英文 350 筆、華語 349 筆。`bench/fleurs.py run` 收集 HTTP 結果（可強制檢查真機 provenance），`reference` 用 `openai-whisper==20250625` 跑 Turbo FP32，兩邊都是固定語言、greedy、純文字。`compare` 對資料集參考答案評分，只對齊相同錄音、完整分割才判定是否比參考高超過 0.5 個百分點。
+- 5 欄 FP32、8 欄 BF16 分拆和 OpenAI 各跑兩筆作冒煙測試：英文 WER 同為 12.12%（包含「100%」與英文原文寫法差異）；華語 CER 同為 0%。這不是完整分割分數，不判定通過。
+- [數位產業署 Taiwan-Tongues-ASR-CE 台灣華語樣本](https://huggingface.co/datasets/adi-gov-tw/Taiwan-Tongues-ASR-CE-dataset-zhtw-sample/tree/ae716234c7188e2b87431b7c1a8a18036819b334) 固定 `test-000000000` 至 `test-000000002`。8 欄 FP32 與 OpenAI 都辨識出前兩筆（繁簡差異），第三筆「納入經常性的辦理事項」兩邊都誤認。保留這三筆，不把參考模型也出錯等同逐字正確。
+- 跨窗檔長 37 秒：在 0 和 26 秒插入兩次 11 秒 JFK，第二句橫跨 30 秒。固定切點漏掉第二句開頭；重讀未確認的窗尾後，兩句都完整、不重複，原生段落為 0–10.38、25–36.38 秒（第二段早於已知音訊起點約 1 秒，不等於字級對齊）。8 欄 FP32 及 BF16 分拆路徑均通過 CLI 端到端回歸。
+
+## 階段目標與驗收
+
+| 階段 | 目標 | 驗收 |
+| --- | --- | --- |
+| 1A：NPU decode 可行性 | 先讀 Gufo 內建模型與 extensions 的 decode 實作；用真實 Turbo 權重和輸入跑單 token | 驗一個 decoder block 的 self-attention、cross-attention、FFN 和 KV cache 更新，另量詞彙表投影；對照 FP32，拆計派送、同步與運算，記下可沿用的 Gufo 路徑和需要專用核心的算子 |
+| 1B：完整 NPU 優先路徑 | 將 32 層 encoder 與 4 層 decoder 接進 Gufo，能用 CLI 和 HTTP 完整轉錄 | Encoder 的投影、attention、FFN，以及 decoder 的投影、self-attention、cross-attention、FFN 和詞彙表投影由 NPU 執行；其他模型算子逐項記錄後端，不允許未揭露的 CPU fallback。CPU decoder 只作對照，不算交付。通過下列品質門檻，端到端 P50 先優於同機 FastFlowLM NPU |
+| 2：追平 whisper.cpp Vulkan | 用階段 1 的整體量測找最大成本，逐項優化 | 品質持平；固定音檔組的每個長度級距，熱機 P50／P95 均不高於同機 Vulkan 對照 |
+| 3：超越 whisper.cpp Vulkan | 在不犧牲品質和 NPU 執行範圍下取得可重現的領先 | 固定音檔組的端到端 P50 優勢大於輪間波動，且各長度級距 P95 不退步；另報 CPU 時間、記憶體、冷啟動與 iGPU 共跑結果，不用共跑結果代替單跑勝負 |
+
+**品質門檻。** 固定 [FLEURS](https://huggingface.co/datasets/google/fleurs) 版本、測試切分和去重規則，參考 [Cohere 的測試腳本](https://github.com/kuo77122/cohere-transcribe-gufo-extension/blob/main/tests/fleurs.py)。英文 `en_us` 以 WER 為主，華語 `cmn_hans_cn` 以 CER 為主，另報繁簡統一後的 CER；兩個語言的主指標各自不得比 OpenAI Whisper Turbo 參考版高超過 0.5 個百分點。兩個後端都以資料集標註為答案，使用相同音檔與評分規則，不把語言平均掉。另用固定台灣華語錄音和跨 30 秒音檔檢查接窗、漏字及段落時間戳。
+
+**速度門檻。** 同一台 Strix Halo、同一批約 3、6–10、30 秒及跨 30 秒音檔，暖機後用 HTTP 從送出到完整回應量測，分開記 P50／P95。固定語言、時間戳與解碼條件；不能對齊的量化、token 數及解碼選項須揭露。跨後端速度比較以相近轉錄品質為前提。此前 JFK 的 Vulkan 407 ms 與 FastFlowLM 1,202 ms 是已測對照，不是所有音檔的通用門檻。
+
+**優化順序。** 1A 已通過；1B 已跑通 Gufo CLI／HTTP 和段落時間戳，但還沒通過完整品質與速度驗收。先拆解 attention 後兩次輸出投影的交替派送成本，再改善 encoder 投影精度。先前共用 GEMM／attention 的共同設計維持暫停；不宣稱共用派送已成功。每次記錄保留與淘汰的做法，不把單層或單一算子倍率當成轉錄加速。

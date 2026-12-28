@@ -1,0 +1,248 @@
+#include <gufo/ext/asr.hpp>
+#include <gufo/ext/audio.hpp>
+#include <gufo/ext/generated/whisper_turbo_constants.hpp>
+#include <gufo/ext/json.hpp>
+#include <gufo/ext/registry.hpp>
+
+#include "fused_attention_kernel.hpp"
+#include "whisper_audio.hpp"
+#include "whisper_decode_policy.hpp"
+#include "whisper_decoder.hpp"
+#include "whisper_encoder.hpp"
+#include "whisper_text.hpp"
+#include "whisper_weights.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+
+namespace whisper_turbo {
+namespace {
+namespace ext = gufo::ext;
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+constexpr char kModel[] = "whisper-large-v3-turbo";
+constexpr std::uint32_t kRate = 16000;
+constexpr std::uint64_t kMaxSeconds = 1800;
+constexpr std::size_t kTailOverlapFrames = 500;  // 5 s at 100 mel frames/s.
+
+double Ms(Clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+bool Probe(std::string_view root) {
+  try {
+    std::ifstream file(fs::path(root) / "config.json", std::ios::binary);
+    if (!file) return false;
+    const std::string text{std::istreambuf_iterator<char>(file), {}};
+    const auto config = gufo::json::parse(text);
+    return config.member_str("model_type") == "whisper" &&
+           config.member_size("vocab_size") == Decoder::kVocab &&
+           config.member_size("d_model") == Encoder::kWidth &&
+           config.member_size("encoder_layers") == 32 && config.member_size("decoder_layers") == 4;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+void CheckModel(const fs::path& root) {
+  if (!Probe(root.string())) throw std::runtime_error("this provider requires Whisper large-v3-turbo");
+  for (const auto* name : {"model.safetensors", "vocab.json", "merges.txt", "added_tokens.json",
+                           "generation_config.json"})
+    if (!fs::is_regular_file(root / name)) throw std::runtime_error("missing " + (root / name).string());
+}
+
+bool Resolve(std::string_view root, std::string* error) {
+  try {
+    CheckModel(fs::path(root));
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+class Runner final : public ext::AsrRunner {
+ public:
+  Runner(const fs::path& root, const fs::path& npu, bool timestamps)
+      : timestamps_(timestamps), weights_(root / "model.safetensors"),
+        tokenizer_(root / "vocab.json", root / "merges.txt"),
+        policy_(tokenizer_, root / "generation_config.json"), device_(gufo::npu::Device::Open()),
+        attention_plan_((npu / "encoder_attn.xclbin").string(), npu / "encoder_attn.elf"),
+        attention_(attention_plan_), encoder_(device_, weights_, [this](const float* qkv, float* out) {
+          attention_.Run(qkv, out);
+        }), decoder_(device_, weights_, npu) {}
+
+  std::string ModelId() const override { return kModel; }
+  std::string BackendName() const override { return "native-xdna2"; }
+  std::size_t MaximumNewTokens() const override { return Decoder::kPositions - 4; }
+  std::uint64_t MaximumAudioSeconds() const override { return kMaxSeconds; }
+
+  bool Transcribe(const ext::TranscriptionRequest& request, const ext::CancellationCheck& is_cancelled,
+                  ext::TranscriptionResult* result, std::string* error) override {
+    const auto start = Clock::now();
+    *result = {};
+    const auto fail = [&](const char* message) {
+      result->timings.total_ms = Ms(start);
+      if (error) *error = message;
+      return false;
+    };
+    const auto cancelled = [&] { return is_cancelled && is_cancelled(); };
+    std::vector<float> pcm;
+    auto samples = request.pcm16k;
+    try {
+      if (request.wav.empty() == samples.empty())
+        throw std::invalid_argument("provide one nonempty audio source");
+      if (!request.wav.empty()) {
+        auto audio = gufo::core::DecodeAudio(request.wav,
+            {.formats = gufo::core::AudioFormats::kAll, .max_seconds = kMaxSeconds, .downmix_mono = true},
+            cancelled);
+        pcm = audio.sample_rate == kRate ? std::move(audio.samples)
+                                         : gufo::core::Resample(audio.samples, audio.sample_rate, kRate);
+        samples = pcm;
+      }
+      if (samples.empty() || samples.size() > kMaxSeconds * kRate)
+        throw std::invalid_argument("Whisper input length is outside the accepted range");
+      result->audio_samples = samples.size();
+      result->timings.decode_audio_ms = Ms(start);
+    } catch (const std::exception& e) {
+      result->invalid_audio = !cancelled();
+      return fail(e.what());
+    }
+
+    try {
+      const auto queued = Clock::now();
+      std::unique_lock lock(mutex_, std::defer_lock);
+      while (!lock.try_lock_for(std::chrono::milliseconds(20))) {
+        if (cancelled()) {
+          result->timings.queue_ms = Ms(queued);
+          return fail("Whisper transcription cancelled");
+        }
+      }
+      result->timings.queue_ms = Ms(queued);
+      if (cancelled()) return fail("Whisper transcription cancelled");
+      const gufo::npu::host::SharePool pool(0, 1);
+      auto phase = Clock::now();
+      LogMel mel;
+      try {
+        mel = ComputeLogMel(samples);
+      } catch (const std::invalid_argument& e) {
+        result->invalid_audio = true;
+        return fail(e.what());
+      }
+      result->timings.feature_extraction_ms = Ms(phase);
+      result->mel_frames = mel.frames;
+      result->language = request.language.value_or("");
+      std::vector<float> window(std::size_t(Encoder::kFrames) * Encoder::kMelBins);
+      for (std::size_t offset = 0; offset < mel.frames;) {
+        if (cancelled()) return fail("Whisper transcription cancelled");
+        const auto rows = std::min(mel.frames - offset, std::size_t(Encoder::kFrames));
+        const auto values = rows * Encoder::kMelBins;
+        std::copy_n(mel.values.data() + offset * Encoder::kMelBins, values, window.data());
+        std::fill(window.begin() + values, window.end(), 0.0f);
+        phase = Clock::now();
+        const auto encoded = encoder_.Encode(window);
+        result->timings.audio_encoder_ms += Ms(phase);
+        phase = Clock::now();
+        decoder_.Prepare(encoded);
+        auto decoded = policy_.Run(decoder_, result->language, request.context,
+                                   request.max_new_tokens, timestamps_ ? rows : 0, cancelled);
+        result->timings.text_decoder_ms += Ms(phase);
+        result->language = decoded.language;
+        if (!decoded.text.empty() && !result->text.empty() && decoded.text.front() != ' ' &&
+            result->text.back() != ' ')
+          result->text += ' ';
+        result->text += decoded.text;
+        result->generated_ids.insert(result->generated_ids.end(), decoded.tokens.begin(), decoded.tokens.end());
+        for (auto& segment : decoded.segments) {
+          result->segments.push_back({
+              .start = (offset + segment.begin_frame) / 100.0,
+              .end = (offset + segment.end_frame) / 100.0,
+              .text = std::move(segment.text), .speaker = std::nullopt});
+        }
+        auto advance = timestamps_ ? decoded.advance_frames : rows;
+        const bool more = offset + rows < mel.frames;
+        if (timestamps_ && more && advance == rows &&
+            (!decoded.segments.empty() || decoded.text.empty())) {
+          // A fixed 30 s cut can hide the first words of speech still in
+          // progress at the edge. Re-read the tail after the last emitted
+          // native segment, never overlap a segment already emitted.
+          const auto committed = decoded.segments.empty() ? 0 : decoded.segments.back().end_frame;
+          advance = std::max(rows - kTailOverlapFrames, committed);
+        }
+        result->incomplete |= !decoded.ended && (advance == rows || !more);
+        offset += advance;
+        ++result->chunks;
+        result->audio_tokens += Encoder::kRows;
+        if (request.on_text && !request.on_text(result->text)) return fail("Whisper transcription cancelled");
+      }
+      if (!result->segments.empty()) result->segment_timestamp_source = ext::TranscriptionTimestampSource::kNative;
+      if (result->chunks) {
+        const auto device = device_.name();
+        result->inference_provenance = ext::TranscriptionInferenceProvenance{
+            .source = "whisper_turbo",
+            .audio_encoder = {"gufo-bfpgemm+xrt-attention", "npu", device, true, false},
+            .text_decoder = {"gufo-q8gemm+aie-attention", "npu", device, true, false}};
+      }
+      result->decoded = result->text;
+      result->timings.total_ms = Ms(start);
+      return true;
+    } catch (const std::invalid_argument& e) {
+      result->invalid_request = true;
+      return fail(e.what());
+    } catch (const std::exception& e) {
+      return fail(e.what());
+    }
+  }
+
+ private:
+  bool timestamps_;
+  std::timed_mutex mutex_;
+  Weights weights_;
+  Tokenizer tokenizer_;
+  DecodePolicy policy_;
+  gufo::npu::Device device_;
+  whisper_bench::FusedAttentionPlan attention_plan_;
+  whisper_bench::FusedAttention attention_;
+  Encoder encoder_;
+  Decoder decoder_;
+};
+
+std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std::string* error) {
+  try {
+    const fs::path root(options.model_root);
+    CheckModel(root);
+    if (!options.projector_path.empty()) throw std::invalid_argument("Whisper does not take --mmproj");
+    const auto* override_dir = ext::FindOption<std::string>(options.provider_options, "--whisper-npu-designs");
+    const fs::path dir = override_dir ? fs::path(*override_dir) : root / "npu";
+    if (!fs::is_regular_file(dir / "decoder_attention_bf16x2.xclbin") &&
+        !fs::is_regular_file(dir / "decoder_attention.xclbin"))
+      throw std::runtime_error("missing decoder NPU xclbin under " + dir.string());
+    for (const auto* name : {"encoder_attn.xclbin", "encoder_attn.elf",
+                             "self_attention.insts", "cross_attention.insts"})
+      if (!fs::is_regular_file(dir / name)) throw std::runtime_error("missing NPU asset " + (dir / name).string());
+    for (int i = 2; i <= 28; ++i) {
+      const auto path = dir / ("self_attention_" + std::to_string(i) + ".insts");
+      if (!fs::is_regular_file(path)) throw std::runtime_error("missing NPU asset " + path.string());
+    }
+    const auto* timestamps = ext::FindOption<bool>(options.provider_options, "--whisper-timestamps");
+    return std::make_unique<Runner>(root, dir, timestamps && *timestamps);
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return nullptr;
+  }
+}
+}  // namespace
+}  // namespace whisper_turbo
+
+void whisper_turbo_provider_register(gufo::ext::Registry& registry) {
+  registry.AddProvider(gufo::ext::generated::extension_whisper_turbo::kProvider_whisper_large_v3_turbo);
+  registry.AddAsrProvider({.id = "whisper-large-v3-turbo", .probe = &whisper_turbo::Probe,
+                           .resolve = &whisper_turbo::Resolve, .create_with_options = &whisper_turbo::Create});
+}
+void whisper_turbo_register(gufo::ext::Registry&) {}

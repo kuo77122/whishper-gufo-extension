@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "name": "whisper_turbo",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.138",
+  "entry": "whisper_turbo_register",
+  "registration_target": "gufo_whisper_turbo",
+  "depends": [],
+  "platforms": ["linux"],
+  "providers": [{
+    "id": "whisper-large-v3-turbo",
+    "capability": "speech_recognition",
+    "keys": ["safetensors:whisper_large_v3_turbo"],
+    "model_ids": ["whisper-large-v3-turbo"],
+    "target": "gufo_whisper_turbo",
+    "entry": "whisper_turbo_provider_register"
+  }],
+  "options": [{
+    "name": "--whisper-npu-designs",
+    "type": "path",
+    "commands": ["serve asr", "transcribe"],
+    "providers": ["whisper-large-v3-turbo"],
+    "help": "Directory containing compiled XDNA2 attention designs (default: npu under the model directory)"
+  }, {
+    "name": "--whisper-timestamps",
+    "type": "boolean",
+    "commands": ["serve asr", "transcribe"],
+    "providers": ["whisper-large-v3-turbo"],
+    "help": "Generate model-native segment timestamps (default: text only)"
+  }],
+  "models": [{
+    "id": "whisper-large-v3-turbo",
+    "provider": "whisper-large-v3-turbo",
+    "license": "mit",
+    "description": "OpenAI Whisper large-v3-turbo for AMD XDNA2 NPU",
+    "components": [{
+      "role": "weights",
+      "option": "--model",
+      "install": "required",
+      "entry": ".",
+      "source": {"hf": "openai/whisper-large-v3-turbo", "revision": "41f01f3fe87f28c78e2fbf8b568835947dd65ed9"},
+      "include": ["config.json", "model.safetensors", "vocab.json", "merges.txt", "added_tokens.json", "generation_config.json"]
+    }]
+  }],
+  "targets": {"gufo_whisper_turbo": {"requires": []}}
+}
