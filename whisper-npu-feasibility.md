@@ -435,3 +435,17 @@ python3 bench/llm_contention.py \
 | Vulkan encoder → CPU 逐 token | 同樣讀回到主機，仍由 NPU 做 cross-K/V；暖機 P50 分別為 **9.5 ms** 與 **184 ms** | 只證明可解碼。Vulkan CLI 的 **211 ms** encoder 指標含原本的 GPU cross-K/V，不能把數字直接相加當作整體延遲 |
 
 JFK 只證明介面打通；不能代替完整品質或各長度級距速度比較。此輪保留 NPU＋CPU，暫不新增 NPU＋GPU 發行路徑。探針、對照及原始資料保存在本機 benchmark cache 的 `llm-contention/{handoff.sh,handoff.patch,encoder-handoff.cpp,handoff-*.log}`。先前 encoder 的 8×8 最小共同設計仍維持暫停。
+
+### 純 GPU 縮窗探針：更快，但文字改變
+
+先在現成 Vulkan 對照裡驗證演算法，不把它當成 Gufo 的純 GPU 後端。兩組共用 whisper.cpp v1.8.4、Turbo Q5_0、8 個 CPU 執行緒、greedy、原生時間戳和無溫度重試；只改 `/inference` 的 `audio_ctx`。同一個熱機 HTTP 服務交替送兩組請求，每檔每組量 5 次，另各暖機一次。
+
+| 音檔 | 縮窗後 encoder rows | 完整窗 P50／P95 | 縮窗 P50／P95 | 文字差異 |
+| --- | ---: | ---: | ---: | --- |
+| 3.0 秒 | 512 | 390／393 ms | 132／133 ms | 追加「The first.」 |
+| 6.4 秒 | 768 | 417／418 ms | 217／217 ms | 末尾省略號差異 |
+| 11.0 秒 JFK | 1,024 | 425／427 ms | 261／262 ms | 無 |
+| 30.0 秒 | 1,500 | 737／738 ms | 738／740 ms | 無 |
+| 41.86 秒 | 1,500 | 847／852 ms | 844／848 ms | 無 |
+
+短檔裁切的提速是真的，但 3 秒就出現實詞差異；30 秒以上保留完整窗，沒有可重現的收益。這一版不納入發行，也不把這組結果當成純 GPU 超越 Vulkan 的驗收。原始 wall time 和回應保存在本機 `gpu-context/`。
