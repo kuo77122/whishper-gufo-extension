@@ -460,3 +460,53 @@ JFK 只證明介面打通；不能代替完整品質或各長度級距速度比�
 原始數值在本機 `llm-contention/{pool-sweep,epilogue-sweep}.log`，探針為同目錄 `encoder-handoff.cpp` 與 `encoder-epilogue.cpp`。這兩項都未縮短 NPU encoder 的主要成本，下一輪要能省掉裝置工作，而不是只省宿主端掃描。
 
 另以 `GUFO_NPU_PROFILE=1` 跑同一首 JFK 的真機 CLI：134 筆 BFP 記錄包含 2 個卷積、32 層各 4 個投影、4 個 decoder cross-K/V 投影。32 層的 attention 輸出投影在 `npu` 欄累計 **124.4 ms**（每層中位數 **3.88 ms**），同一欄的 QKV、FFN up、FFN down 分別 **32.4／38.4／46.5 ms**。`npu` 欄含等待，這不是硬體純算時，也不能把 124.4 ms 全算成上下文切換。原始資料為 `llm-contention/encoder-bfp-profile.{json,log}`。
+
+隔離同一個投影與相同 1,500 列輸入，連續在同一個 BFP 上下文執行為 **0.87–0.89 ms P50**；插入另一個**相同 BFP 設計**的上下文後為 **3.30 ms**，改插入融合 attention 上下文則為 **3.32 ms**。等待 1、3 或 6 ms 再投影都沒有消掉額外延遲，投影結果逐位元相同。這把主要差額縮小到跨上下文工作，不是 attention 的輸出內容；仍未直接量到驅動各子步驟。原始資料在 `llm-contention/projection-{bfp,attention}.tsv`。
+
+### 同輪對照：NPU＋CPU 仍落後 Vulkan
+
+兩個熱機服務都要求原生時間戳，固定英文；Vulkan 使用 Turbo Q5_0、greedy、8 執行緒與無溫度重試。每檔交替送請求給兩個後端，沒有同時執行；首輪不算，取 10 次 HTTP P50／P95。
+
+| 音檔 | NPU＋CPU | whisper.cpp Vulkan |
+| --- | ---: | ---: |
+| 3.0 秒 | 597／599 ms | 388／389 ms |
+| 6.4 秒 | 639／641 ms | 414／416 ms |
+| 11.0 秒 JFK | 644／644 ms | 420／423 ms |
+| 30.0 秒 | 864／866 ms | 726／727 ms |
+| 41.86 秒 | 1,564／1,568 ms | 834／835 ms |
+
+JFK 和 41.86 秒測例忽略空白後文字相同，其他三筆有差異。這是完整請求的實測，不宣稱兩種量化、段落切點與 decode token 數完全對齊。原始資料在本機 `isolated-alternating/times.tsv` 及同目錄的 HTTP 回應。
+
+## GPU 路徑改採 ROCm/HIP
+
+Vulkan 留作速度對照；不把 HIP 加到 NPU＋CPU 的必要相依。Gufo v0.45.0 在 HIP 建置中有 [`gufo_ext_hip`](https://github.com/gufo-org/gufo/blob/v0.45.0/include/gufo/ext/changes/0.2/public-link-targets.md) 與實驗性 [`HipGraphDecodeExecutor`](https://github.com/gufo-org/gufo/blob/v0.45.0/include/gufo/ext/experimental/hip_graph_decode_executor.hpp)。使用既有 ASR provider 接點，不改 CLI 或 HTTP 契約。Qwen 有可讀的 HIP decode 實作，但它的模型布局不同；[`gufo::qwen_family`](https://github.com/gufo-org/gufo/blob/v0.45.0/include/gufo/ext/changes/0.3/qwen-family-library.md) 也不是該版動態擴充可依賴的介面。
+
+採用 Strix Halo Engine Lab 的三項做法：
+
+1. [單列、量化權重常駐](https://github.com/hyukudan/strix-halo-engine-lab/blob/main/docs/architecture/05-kernel-design.md)：先用同一 Q8 block32 格式比 VALU 與 packed dot4，不先改量化或用大 GEMM 套單列。權重在載入時打包一次。
+2. [固定緩衝區與明確的填充／生成分工](https://github.com/hyukudan/strix-halo-engine-lab/blob/main/docs/architecture/04-execution-and-graphs.md)：模型權重、KV 與 scratch 留在 GPU，cross-K/V 每窗只建一次。以整個 token step 為交接單位，不往返傳每個算子的中間結果。先保留目前時間戳與 suppression 規則。
+3. [先量完整路徑，再決定 graph](https://github.com/hyukudan/strix-halo-engine-lab/blob/main/docs/architecture/15-optimization-strategy.md)：只有 launch／sync 在整步形成瓶頸才做 graph replay。若採用，位置與有效 key 數從裝置輸入讀取，緩衝區重配就作廢重抓。Whisper 的四層 dense decoder 不先導入 MoE、speculative decode 或 USB4。
+
+### 真機 HIP 單列投影
+
+用 TheRock 10.1.0 編譯 `gfx1151` wave32，不安裝系統 ROCm。先用 Gufo 可攜版的 runtime 枚舉到一個 GPU，再用 TheRock 實跑真實 Whisper Turbo 的兩個 decoder 投影。CPU 參考是既有 VNNI，同一份 Q8 block32 權重與 activation 量化。GPU 時間包括 activation 量化和投影；同步牆鐘含 launch 與等待，不含一次性上傳或 logits 下載。
+
+| 投影（輸出 × 輸入） | CPU VNNI P50／P95 | HIP VALU 同步 P50／P95 | HIP dot4 同步 P50／P95 |
+| --- | ---: | ---: | ---: |
+| FFN up（5,120 × 1,280） | 30.9／73.1 µs | 40.0／49.1 µs | 21.4／22.0 µs |
+| 詞彙表（51,866 × 1,280） | 466.6／495.6 µs | 558.0／569.1 µs | 337.9／340.6 µs |
+
+各 60 次熱機樣本。兩種 GPU 核心均與 CPU 相同 top-1，相對 L2 不超過 `9.7e-7`。目前獲益最大的是 packed dot4 的 vocabulary 投影，單算子約少 **0.13 ms/token**；這不足以推定整個 decoder 或 NPU＋GPU 能超過 Vulkan。下一個驗收單位是四層 HIP decoder 加 cross-K/V、logit 規則和取樣的完整步，而不是更多孤立 GEMV。
+
+重跑時使用 Gufo v0.45.0 來源、其 portable runtime 和已解壓的 TheRock 10.1.0。`FIXTURE` 是 `bench/prepare_decoder_fixture.py` 產生並含 `token_w.f32` 的完整 decoder fixture：
+
+```sh
+cmake -S bench -B build-hip -DCMAKE_BUILD_TYPE=Release \
+  -DGUFO_SOURCE_DIR="$GUFO_SOURCE" -DGUFO_PORTABLE_DIR="$GUFO_PORTABLE" \
+  -DWHISPER_BENCH_HIP=ON -DCMAKE_PREFIX_PATH="$ROCM" \
+  -DCMAKE_HIP_COMPILER="$ROCM/lib/llvm/bin/clang++" \
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM"
+cmake --build build-hip --target hip_projection
+LD_LIBRARY_PATH="$ROCM/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  build-hip/hip_projection "$FIXTURE"
+```

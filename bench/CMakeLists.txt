@@ -48,6 +48,19 @@ foreach(bench IN ITEMS encoder_block attention joint_context decoder_step)
   target_link_libraries(${bench} PRIVATE gufo_bfpgemm)
 endforeach()
 
+option(WHISPER_BENCH_HIP "Build the gfx1151 ROCm/HIP projection probe" OFF)
+if(WHISPER_BENCH_HIP)
+  enable_language(HIP)
+  find_package(hip CONFIG REQUIRED)
+  add_executable(hip_projection hip_projection.cpp hip_projection.hip)
+  # The single HIP translation unit embeds its device image. Link through the
+  # host C++ compiler, as for the other standalone Gufo probes.
+  set_target_properties(hip_projection PROPERTIES LINKER_LANGUAGE CXX
+    HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES gfx1151)
+  target_include_directories(hip_projection PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src")
+  target_link_libraries(hip_projection PRIVATE gufo_bfpgemm hip::host)
+endif()
+
 # Optional experiment with AMD's pinned prebuilt fused kernel. Neither the
 # default Gufo benches nor the extension link FastFlowLM's inference engine.
 set(AMD_FLM_SOURCE_DIR "" CACHE PATH "FastFlowLM v1.0.16 source tree (fused experiment only)")
