@@ -449,3 +449,12 @@ JFK 只證明介面打通；不能代替完整品質或各長度級距速度比�
 | 41.86 秒 | 1,500 | 847／852 ms | 844／848 ms | 無 |
 
 短檔裁切的提速是真的，但 3 秒就出現實詞差異；30 秒以上保留完整窗，沒有可重現的收益。這一版不納入發行，也不把這組結果當成純 GPU 超越 Vulkan 的驗收。原始 wall time 和回應保存在本機 `gpu-context/`。
+
+### NPU encoder：減少 CPU 執行緒與融合投影寫回
+
+用同一套 Gufo `BfpGemm`、注意力核心及真實 JFK 權重，在單一程序中交替跑 32 層完整 encoder。兩項探針的輸出都和完整固定窗逐位元相同。
+
+- **CPU pool：** 4、8、16、32 執行緒各量 5 次暖機後的完整 encoder。P50 依序為 **672.1、593.3、545.5、533.2 ms**。縮小 pool 不會加速單跑；共載時如果要用較少 CPU 資源，需另報延遲代價。
+- **投影寫回：** 用 Gufo 的 `BfpGemm::Epilogue` 在 BF16 輸出 tile 轉回 FP32 時做 bias、residual 或 GELU，避免再走一次整個張量。暖機後交替量 6 組，P50 **531.7 → 530.9 ms**，低於輪間波動，因此不保留第二套程式路徑。
+
+原始數值在本機 `llm-contention/{pool-sweep,epilogue-sweep}.log`，探針為同目錄 `encoder-handoff.cpp` 與 `encoder-epilogue.cpp`。這兩項都未縮短 NPU encoder 的主要成本，下一輪要能省掉裝置工作，而不是只省宿主端掃描。
