@@ -277,6 +277,18 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 
 用同一套 Q8 權重、同一個位置，僅改 attention 執行裝置，再量 12 次。四層 self／cross 的輸出投影 P50 各從 **0.583／0.610 ms**（CPU attention 對照）增到 **11.463／11.479 ms**（NPU attention）；中間的 cross-Q 投影只從 0.576 增到 0.670 ms。開啟 `GUFO_NPU_PROFILE=1`，Q8 投影等待超過 1 ms 的次數從 14/325 增到 118/325。這把延遲縮小到兩套 NPU 工作交替後的等待，不能再用「Q8 矩陣本身太大」解釋；仍未量到驅動內部各階段獨立時間。
 
+### 淘汰只把 decoder 拆成兩個四欄分區
+
+原先只有四個 attention worker 的 xclbin 仍宣告八欄分區。另用同版 MLIR-AIE 把 attention 改成 `AIEDevice.npu2_4col`，把 Gufo Q8Gemm 設計限制為 `from_name("npu2", n_cols=4)`；Q8 主機端改為 8 條 shim 資料流，輸出步幅及解包迴圈改為四欄。以 `xclbinutil --dump-section AIE_PARTITION:JSON:...` 確認兩個 xclbin 都宣告四欄；另把可用起始欄各限制為 0（Q8Gemm）和 4（attention）重測。相同四層／第 17 個位置，各暖機後量 12 次。
+
+| 四欄 Q8Gemm 路徑 | 四層 self-out／cross-out P50 | 逐 token P50／P95 | logits 相對 L2 |
+| --- | ---: | ---: | ---: |
+| CPU attention 對照 | 0.742／0.795 ms | 11.255／11.983 ms | 1.457% |
+| 兩套四欄 NPU 設計 | 10.401／10.431 ms | 72.430／73.433 ms | 1.452% |
+| 起始欄各限制為 0／4 | 10.422／10.434 ms | 72.119／74.386 ms | 1.452% |
+
+兩份數值都正確，但這個硬體、驅動和 XRT 組合下，只限制分區寬度及起始欄並未省掉交替派送的延遲。沒有量到驅動實際配置的實體欄位，不把宣告的起始欄當成執行證明。保留八欄 BF16 分拆版本，四欄變體不納入擴充。原始輸出在本機 `partition-probe/{isolated-checked,split-checked,pinned/result}.out`。
+
 ### 品質冒煙測試與接窗
 
 - [FLEURS 固定版 `70bb2e8`](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd)：沿用 Cohere 的選檔方式，每個句子 ID 取 `test.tsv` 第一筆。去重後英文 350 筆、華語 349 筆。`bench/fleurs.py run` 收集 HTTP 結果（可強制檢查真機 provenance），`reference` 用 `openai-whisper==20250625` 跑 Turbo FP32，兩邊都是固定語言、greedy、純文字。`compare` 對資料集參考答案評分，只對齊相同錄音、完整分割才判定是否比參考高超過 0.5 個百分點。
