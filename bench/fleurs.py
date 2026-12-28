@@ -98,23 +98,49 @@ def input_rows(args):
     return split, rows
 
 
-def save_run(args, split, records):
-    result = {"revision": REVISION, "split": "test", "locale": args.locale,
+def checkpoint(args, split, records, settings):
+    result = {"revision": REVISION, "split": "test", "locale": args.locale, "settings": settings,
               "complete": len(records) == len(split), "records": records}
-    args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"clips": len(records), "complete": result["complete"],
+    temporary = args.out.with_name(args.out.name + ".tmp")
+    temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(args.out)
+
+
+def resume(args, rows, settings):
+    if not args.resume or not args.out.exists():
+        return {}
+    data = json.loads(args.out.read_text(encoding="utf-8"))
+    if ((data["revision"], data["split"], data["locale"]) != (REVISION, "test", args.locale)
+            or data.get("settings") != settings):
+        raise ValueError("checkpoint dataset, backend, or options changed")
+    records = data["records"]
+    if not records.keys() <= rows.keys() or any(
+            record["file"] != rows[key][0] or not isinstance(record["text"], str)
+            or not isinstance(record["ms"], (int, float)) for key, record in records.items()):
+        raise ValueError("checkpoint contains different recordings or invalid predictions")
+    return records
+
+
+def report(split, records):
+    print(json.dumps({"clips": len(records), "complete": len(records) == len(split),
                       **percentiles([item["ms"] for item in records.values()])}))
 
 
 def run(args):
     split, rows = input_rows(args)
     language, _ = LOCALES[args.locale]
-    for path, _ in list(rows.values())[:args.warmup]:
+    settings = {"kind": "http", "url": args.url.rstrip("/"), "model": args.model,
+                "require_npu": args.require_npu}
+    records = resume(args, rows, settings)
+    pending = [(key, path) for key, (path, _) in rows.items() if key not in records]
+    for _, path in pending[:args.warmup]:
         transcribe(args.url, language, args.model, args.audio / path, args.timeout)
-    records = {}
-    for key, (path, _) in rows.items():
+    for key, path in pending:
         start = time.perf_counter()
-        response = transcribe(args.url, language, args.model, args.audio / path, args.timeout)
+        try:
+            response = transcribe(args.url, language, args.model, args.audio / path, args.timeout)
+        except OSError as error:
+            raise RuntimeError(f"FLEURS {args.locale} {key}, {path}: {error}") from error
         elapsed = (time.perf_counter() - start) * 1000
         if args.require_npu:
             for stage in ("audio_encoder", "text_decoder"):
@@ -123,25 +149,35 @@ def run(args):
                         or info.get("cpu_fallback") is not False):
                     raise ValueError(f"sentence {key}: missing verified NPU execution for {stage}")
         records[key] = {"file": path, "text": response["text"], "ms": elapsed}
-    save_run(args, split, records)
+        checkpoint(args, split, records, settings)
+    report(split, records)
 
 
 def reference(args):
     # An evaluation-only dependency; the Gufo extension does not import Whisper or Torch.
+    from importlib.metadata import version
+
     import whisper
 
     split, rows = input_rows(args)
     language, _ = LOCALES[args.locale]
+    settings = {"kind": "openai", "version": version("openai-whisper"), "model": "turbo",
+                "device": args.device, "precision": "fp32"}
+    records = resume(args, rows, settings)
+    pending = [(key, path) for key, (path, _) in rows.items() if key not in records]
+    if not pending:
+        report(split, records)
+        return
     model = whisper.load_model("turbo", device=args.device, download_root=str(args.cache))
-    records = {}
-    for key, (path, _) in rows.items():
+    for key, path in pending:
         start = time.perf_counter()
         response = model.transcribe(str(args.audio / path), language=language, task="transcribe",
                                     temperature=0, beam_size=1, fp16=False, sample_len=256,
                                     condition_on_previous_text=False, without_timestamps=True,
                                     no_speech_threshold=None, verbose=None)
         records[key] = {"file": path, "text": response["text"], "ms": (time.perf_counter() - start) * 1000}
-    save_run(args, split, records)
+        checkpoint(args, split, records, settings)
+    report(split, records)
 
 
 def load_predictions(path, rows, locale, subset):
@@ -189,6 +225,7 @@ def main():
     inputs.add_argument("--audio", type=Path, required=True)
     inputs.add_argument("--out", type=Path, required=True)
     inputs.add_argument("--limit", type=int, default=0, help="smoke test only; 0 runs the entire split")
+    inputs.add_argument("--resume", action="store_true", help="continue matching predictions in the output file")
     commands = root.add_subparsers(dest="command", required=True)
     collect = commands.add_parser("run", parents=[common, inputs], help="record HTTP transcripts and wall times")
     collect.add_argument("--url", default="http://127.0.0.1:8080")
