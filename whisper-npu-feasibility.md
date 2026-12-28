@@ -458,3 +458,5 @@ JFK 只證明介面打通；不能代替完整品質或各長度級距速度比�
 - **投影寫回：** 用 Gufo 的 `BfpGemm::Epilogue` 在 BF16 輸出 tile 轉回 FP32 時做 bias、residual 或 GELU，避免再走一次整個張量。暖機後交替量 6 組，P50 **531.7 → 530.9 ms**，低於輪間波動，因此不保留第二套程式路徑。
 
 原始數值在本機 `llm-contention/{pool-sweep,epilogue-sweep}.log`，探針為同目錄 `encoder-handoff.cpp` 與 `encoder-epilogue.cpp`。這兩項都未縮短 NPU encoder 的主要成本，下一輪要能省掉裝置工作，而不是只省宿主端掃描。
+
+另以 `GUFO_NPU_PROFILE=1` 跑同一首 JFK 的真機 CLI：134 筆 BFP 記錄包含 2 個卷積、32 層各 4 個投影、4 個 decoder cross-K/V 投影。32 層的 attention 輸出投影在 `npu` 欄累計 **124.4 ms**（每層中位數 **3.88 ms**），同一欄的 QKV、FFN up、FFN down 分別 **32.4／38.4／46.5 ms**。`npu` 欄含等待，這不是硬體純算時，也不能把 124.4 ms 全算成上下文切換。原始資料為 `llm-contention/encoder-bfp-profile.{json,log}`。
