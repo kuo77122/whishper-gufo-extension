@@ -15,14 +15,14 @@ peano="$site/llvm-aie"
 cd "$out"
 timeout 15 "$venv/bin/python" "$src/encoder_attention_design.py" > encoder_attention.mlir
 timeout 30 "$peano/bin/clang++" --target=aie2p-none-unknown-elf -O2 -std=c++20 \
-  -D__AIE_API_AIE_ADF_HPP__ -I"$site/mlir_aie/include" -ffunction-sections \
+  -D__AIE_API_AIE_ADF_HPP__ -I"$site/mlir_aie/include" -ffunction-sections -fstack-size-section \
   -c "$src/encoder_attention_kernels.cc" -o encoder_attention_kernels.o
 timeout 180 "$venv/bin/aiecc" -j 2 --unified --peano="$peano" --device-cache="$out/cache" \
-  --xclbinutil-path="$packager" --get-xclbin --xclbin-name=encoder_attention.xclbin \
+  --xclbinutil-path="$packager" --get-xclbin --xclbin-name=encoder_attention_v2.xclbin \
   --get-npu-insts encoder_attention.mlir
 set -- insts_*_encoder_attention.bin
 if [ "$#" -ne 1 ] || [ ! -s "$1" ]; then
   echo 'expected one encoder attention instruction stream' >&2
   exit 1
 fi
-mv -- "$1" encoder_attention.insts
+mv -- "$1" encoder_attention_v2.insts

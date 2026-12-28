@@ -5,6 +5,7 @@
 #include <gufo/ext/registry.hpp>
 
 #include "fused_attention_kernel.hpp"
+#include "npu_encoder_attention.hpp"
 #include "whisper_audio.hpp"
 #include "whisper_decode_policy.hpp"
 #include "whisper_decoder.hpp"
@@ -22,6 +23,7 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 
@@ -71,18 +73,39 @@ bool Resolve(std::string_view root, std::string* error) {
   }
 }
 
+enum class EncoderAttention { kAmd, kCpu, kNative };
+
 class NpuStages {
  public:
-  NpuStages(Weights& weights, const fs::path& designs, bool cpu_attention, bool cpu_decoder, bool hip_decoder)
+  NpuStages(Weights& weights, const fs::path& designs, bool cpu_attention, bool cpu_decoder, bool hip_decoder,
+            EncoderAttention mode)
       : device(gufo::npu::Device::Open()),
-        attention_plan((designs / "encoder_attn.xclbin").string(), designs / "encoder_attn.elf"),
-        attention(attention_plan), encoder(device, weights, [this](const float* qkv, float* out) {
-          attention.Run(qkv, out);
+        amd_plan(mode == EncoderAttention::kAmd
+                     ? std::optional<whisper_bench::FusedAttentionPlan>(
+                           std::in_place, (designs / "encoder_attn.xclbin").string(), designs / "encoder_attn.elf")
+                     : std::nullopt),
+        amd(amd_plan ? std::make_unique<whisper_bench::FusedAttention>(*amd_plan) : nullptr),
+        native(mode == EncoderAttention::kNative ? std::make_unique<NpuEncoderAttention>(device, designs) : nullptr),
+        encoder(device, weights, [this](const float* qkv, float* out) {
+          if (native) {
+            native->Run(qkv, out);
+          } else if (amd) {
+            amd->Run(qkv, out);
+          } else {
+            constexpr auto w = Encoder::kWidth;
+            constexpr auto heads = NpuEncoderAttention::Heads;
+            constexpr auto width = NpuEncoderAttention::HeadWidth;
+            gufo::npu::host::Attention(
+                {qkv, 3 * w, qkv + w, 3 * w, qkv + 2 * w, 3 * w, out, w, Encoder::kRows,
+                 heads, heads, width, width, 0.125f},
+                [](std::size_t, std::size_t* lo, std::size_t* hi) { *lo = 0; *hi = Encoder::kRows; });
+          }
         }), decoder(device, weights, designs, cpu_attention, cpu_decoder, hip_decoder) {}
 
   gufo::npu::Device device;
-  whisper_bench::FusedAttentionPlan attention_plan;
-  whisper_bench::FusedAttention attention;
+  std::optional<whisper_bench::FusedAttentionPlan> amd_plan;
+  std::unique_ptr<whisper_bench::FusedAttention> amd;
+  std::unique_ptr<NpuEncoderAttention> native;
   Encoder encoder;
   Decoder decoder;
 };
@@ -90,7 +113,7 @@ class NpuStages {
 class Runner final : public ext::AsrRunner {
  public:
   Runner(const fs::path& root, const fs::path& npu, bool timestamps, bool cpu_attention,
-         bool cpu_decoder, bool hip_decoder, bool pure_hip)
+         bool cpu_decoder, bool hip_decoder, bool pure_hip, EncoderAttention attention)
       : timestamps_(timestamps), weights_(root / "model.safetensors"),
         tokenizer_(root / "vocab.json", root / "merges.txt"),
         policy_(tokenizer_, root / "generation_config.json") {
@@ -102,7 +125,7 @@ class Runner final : public ext::AsrRunner {
 #else
     if (pure_hip) throw std::invalid_argument("Whisper HIP inference requires a HIP-enabled Gufo build");
 #endif
-    npu_ = std::make_unique<NpuStages>(weights_, npu, cpu_attention, cpu_decoder, hip_decoder);
+    npu_ = std::make_unique<NpuStages>(weights_, npu, cpu_attention, cpu_decoder, hip_decoder, attention);
   }
 
   std::string ModelId() const override { return kModel; }
@@ -258,7 +281,9 @@ class Runner final : public ext::AsrRunner {
     const auto device = npu_->device.name();
     const auto& decoder = npu_->decoder;
     return {.source = "whisper_turbo",
-            .audio_encoder = {"gufo-bfpgemm+xrt-attention", "npu", device, true, false},
+            .audio_encoder = {npu_->amd ? "gufo-bfpgemm+xrt-attention"
+                              : npu_->native ? "gufo-bfpgemm+native-aie-attention" : "gufo-bfpgemm+cpu-attention",
+                              npu_->amd || npu_->native ? "npu" : "npu+cpu", device, true, false},
             .text_decoder = {decoder.UsesHip() ? "gufo-bfpgemm-prefill+hip-w8a32-decode"
                               : decoder.UsesCpuProjection() ? "gufo-bfpgemm-prefill+cpu-vnni-decode"
                               : decoder.UsesCpuAttention() ? "gufo-q8gemm+cpu-attention"
@@ -294,6 +319,16 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
     const bool hip_decoder = hip_option && *hip_option;
     const auto* pure_hip_option = ext::FindOption<bool>(options.provider_options, "--whisper-hip");
     const bool pure_hip = pure_hip_option && *pure_hip_option;
+    const auto* encoder_option = ext::FindOption<std::string>(options.provider_options, "--whisper-encoder-attention");
+    auto attention = EncoderAttention::kAmd;
+    if (encoder_option) {
+      if (!cpu_decoder || pure_hip || hip_decoder)
+        throw std::invalid_argument("--whisper-encoder-attention requires --whisper-cpu-decoder");
+      if (*encoder_option == "native") attention = EncoderAttention::kNative;
+      else if (*encoder_option == "cpu") attention = EncoderAttention::kCpu;
+      else if (*encoder_option != "amd")
+        throw std::invalid_argument("--whisper-encoder-attention must be amd, cpu or native");
+    }
     if (pure_hip && (hip_decoder || cpu_attention || override_dir))
       throw std::invalid_argument("--whisper-hip cannot be combined with the Whisper NPU or CPU options");
     if (hip_decoder && cpu_attention)
@@ -307,8 +342,13 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
         throw std::runtime_error("missing NPU asset " + (dir / path).string());
     };
     if (!pure_hip) {
-      require("encoder_attn.xclbin");
-      require("encoder_attn.elf");
+      if (attention == EncoderAttention::kAmd) {
+        require("encoder_attn.xclbin");
+        require("encoder_attn.elf");
+      } else if (attention == EncoderAttention::kNative) {
+        require(NpuEncoderAttention::Image);
+        require(NpuEncoderAttention::Schedule);
+      }
     }
     if (!pure_hip && !cpu_attention && !hip_decoder) {
       const bool shared = fs::is_regular_file(dir / "decoder_shared.xclbin");
@@ -325,7 +365,7 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
     }
     const auto* timestamps = ext::FindOption<bool>(options.provider_options, "--whisper-timestamps");
     return std::make_unique<Runner>(root, dir, timestamps && *timestamps, cpu_attention, cpu_decoder,
-                                    hip_decoder, pure_hip);
+                                    hip_decoder, pure_hip, attention);
   } catch (const std::exception& e) {
     if (error) *error = e.what();
     return nullptr;

@@ -7,7 +7,7 @@ from aie.extras.context import mlir_mod_ctx
 from aie.helpers.dialects.scf import _for, forever_
 
 HEADS, ROWS, WIDTH = 20, 1500, 64
-COLS, WORKERS, QUERIES, KEYS = 8, 4, 8, 32
+COLS, WORKERS, QUERIES, KEYS = 8, 4, 8, 128
 CHUNKS = (ROWS + KEYS - 1) // KEYS
 GROUPS = (ROWS + WORKERS * QUERIES - 1) // (WORKERS * QUERIES)
 Q = QUERIES * WIDTH
@@ -29,7 +29,7 @@ def column(col, kernel):
     tiles = [aie.tile(col, row + 2) for row in range(WORKERS)]
     incoming = aie.object_fifo(f"q{col}", shim, mem, 2, bf16(WORKERS * Q))
     keys = aie.object_fifo(f"host_kv{col}", shim, mem, 2, bf16(KV))
-    broadcast = aie.object_fifo(f"kv{col}", mem, tiles, 2, bf16(KV))
+    broadcast = aie.object_fifo(f"kv{col}", mem, tiles, 1, bf16(KV))
     outgoing = aie.object_fifo(f"o{col}", mem, shim, 2, f32(WORKERS * Q))
     aie.object_fifo_link(keys, broadcast)
     inputs, outputs = [], []
@@ -51,7 +51,7 @@ def worker(tile, q, kv, out, kernel):
     consume = aie.ObjectFifoPort.Consume
     produce = aie.ObjectFifoPort.Produce
 
-    @aie.core(tile, stack_size=0x1800)
+    @aie.core(tile, stack_size=0x3000)
     def run():
         for _ in forever_():
             query = q.acquire(consume, 1)
@@ -89,18 +89,23 @@ with mlir_mod_ctx() as ctx:
                                np.ndarray[(HEADS * CHUNKS * kv_words,), np.dtype[np.int32]],
                                f32(HEADS * queries), sym_name="encoder_attention")
         def transfer(q, kv, out):
+            group_words = WORKERS * Q
             for first in range(0, HEADS, COLS):
-                active = streams[:min(COLS, HEADS - first)]
-                for lane, (q_fifo, kv_fifo, out_fifo) in enumerate(active):
-                    head = first + lane
-                    aiex.npu_dma_memcpy_nd(out_fifo, 0, out, offsets=[0, 0, 0, head * queries],
-                                          sizes=[1, 1, 1, queries], issue_token=True)
-                    aiex.npu_dma_memcpy_nd(q_fifo, 1, q, offsets=[0, 0, 0, head * queries // 2],
-                                          sizes=[1, 1, 1, queries // 2])
+                split = 2 if HEADS - first < COLS else 1
+                for col, (q_fifo, kv_fifo, out_fifo) in enumerate(streams):
+                    head = first + col // split
+                    start = (col % split) * GROUPS // split
+                    stop = (col % split + 1) * GROUPS // split
+                    length = (stop - start) * group_words
+                    offset = head * queries + start * group_words
+                    aiex.npu_dma_memcpy_nd(out_fifo, 0, out, offsets=[0, 0, 0, offset],
+                                          sizes=[1, 1, 1, length], issue_token=True)
+                    aiex.npu_dma_memcpy_nd(q_fifo, 1, q, offsets=[0, 0, 0, offset // 2],
+                                          sizes=[1, 1, 1, length // 2])
                     aiex.npu_dma_memcpy_nd(kv_fifo, 2, kv, offsets=[0, 0, 0, head * CHUNKS * kv_words],
-                                          sizes=[GROUPS, 1, 1, CHUNKS * kv_words],
+                                          sizes=[stop - start, 1, 1, CHUNKS * kv_words],
                                           strides=[0, 0, 0, 1])
-                aiex.dma_wait(*(fifo for _, _, fifo in active))
+                aiex.dma_wait(*(fifo for _, _, fifo in streams))
 
     if not ctx.module.operation.verify():
         raise RuntimeError("encoder attention AIE module failed verification")

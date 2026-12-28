@@ -16,11 +16,13 @@ class NpuEncoderAttention {
  public:
   static constexpr int Rows = 1500, Heads = 20, HeadWidth = 64;
   static constexpr int Width = Heads * HeadWidth;
+  static constexpr char Image[] = "encoder_attention_v2.xclbin";
+  static constexpr char Schedule[] = "encoder_attention_v2.insts";
   struct Timing { double pack_to_ms, run_ms, from_unpack_ms; };
 
   NpuEncoderAttention(gufo::npu::Device& device, const std::filesystem::path& path)
-      : program_(gufo::npu::Program::Load(device, path / "encoder_attention.xclbin")),
-        instructions_(program_.LoadInstructions(path / "encoder_attention.insts")),
+      : program_(gufo::npu::Program::Load(device, path / Image)),
+        instructions_(program_.LoadInstructions(path / Schedule)),
         query_(program_.Allocate(Heads * QueryHead * sizeof(std::uint16_t), 3)),
         key_value_(program_.Allocate(Heads * KvHead * sizeof(std::uint16_t), 4)),
         output_(program_.Allocate(Heads * QueryHead * sizeof(float), 5)) {}
@@ -51,7 +53,7 @@ class NpuEncoderAttention {
   }
 
  private:
-  static constexpr int Micro = 8, Keys = 32, Workers = 4;
+  static constexpr int Micro = 8, Keys = 128, Workers = 4;
   static constexpr int Chunks = (Rows + Keys - 1) / Keys;
   static constexpr int GroupRows = Workers * Micro;
   static constexpr int QueryHead = ((Rows + GroupRows - 1) / GroupRows) * GroupRows * HeadWidth;

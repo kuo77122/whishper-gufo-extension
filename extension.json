@@ -22,6 +22,12 @@
     "providers": ["whisper-large-v3-turbo"],
     "help": "Directory containing compiled XDNA2 attention designs (default: npu under the model directory)"
   }, {
+    "name": "--whisper-encoder-attention",
+    "type": "string",
+    "commands": ["serve asr", "transcribe"],
+    "providers": ["whisper-large-v3-turbo"],
+    "help": "Experimental NPU+CPU encoder attention: amd, cpu or native (default: amd)"
+  }, {
     "name": "--whisper-timestamps",
     "type": "boolean",
     "commands": ["serve asr", "transcribe"],

@@ -1,23 +1,25 @@
 #include <aie_api/aie.hpp>
 
 namespace {
-constexpr int Tile = 8, Width = 64, Keys = 32, Q = Tile * Width;
+constexpr int Tile = 8, Width = 64, Keys = 128, Q = Tile * Width;
 constexpr int KeyTiles = Keys / Tile, FeatureTiles = Width / Tile;
 constexpr int TailKeys = 1500 % Keys;
 using Mmul = aie::mmul<Tile, Tile, Tile, bfloat16, bfloat16, accfloat>;
-using F8 = aie::vector<float, Tile>;
 
-// Round x/log(2) to a nearby integer and evaluate exp on the reduced interval.
-// Clamp before conversion so the bit construction always gives a normal power of two.
-F8 Exp(F8 x) {
-  x = aie::max(x, -86.0f);
-  const auto z = aie::mul(x, 1.44269504089f).to_vector<float>();
-  const auto n = aie::to_fixed<int32>(z);
-  const auto r = aie::msc(aie::accum<accfloat, Tile>(x), aie::to_float(n), 0.69314718056f).to_vector<float>();
-  auto y = aie::broadcast<float, Tile>(1.0f / 720.0f);
-  for (const float c : {1.0f / 120, 1.0f / 24, 1.0f / 6, 0.5f, 1.0f, 1.0f})
-    y = aie::mac(aie::accum<accfloat, Tile>(aie::broadcast<float, Tile>(c)), r, y).to_vector<float>();
-  return aie::mul(y, aie::upshift(aie::add(n, 127), 23).cast_to<float>()).to_vector<float>();
+constexpr float ScoreScale = 0.180336880111f;  // log2(e) / sqrt(HeadWidth)
+alignas(32) constexpr bfloat16 Identity[64] = {
+    1,0,0,0,0,0,0,0, 0,1,0,0,0,0,0,0, 0,0,1,0,0,0,0,0, 0,0,0,1,0,0,0,0,
+    0,0,0,0,1,0,0,0, 0,0,0,0,0,1,0,0, 0,0,0,0,0,0,1,0, 0,0,0,0,0,0,0,1};
+
+struct Block {
+  v64bfp16ebs8 hi, lo;
+};
+
+Block Split(aie::vector<bfloat16, 64> value, v64bfp16ebs8 unit) {
+  const aie::accum<accfloat, 64> exact(value);
+  const auto hi = ::to_v64bfp16ebs8(exact);
+  const aie::accum<accfloat, 64> rounded(::mul_8x8_8x8T(hi, unit));
+  return {hi, ::to_v64bfp16ebs8(aie::sub(exact, rounded))};
 }
 
 float Reciprocal(float sum) {
@@ -31,11 +33,12 @@ float Reciprocal(float sum) {
 template <int Valid>
 void Attend(const bfloat16* q, const bfloat16* kv, float* state) {
   alignas(32) float score[KeyTiles][Tile][Tile];
+  const auto unit = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(Identity)));
   for (int k = 0; k < KeyTiles; ++k) {
     Mmul dot;
     for (int f = 0; f < FeatureTiles; ++f)
       dot.mac(aie::load_v<64>(q + f * 64), aie::load_v<64>(kv + (k * FeatureTiles + f) * 64));
-    aie::store_v(&score[k][0][0], aie::mul(dot.to_vector<float>(), 0.125f).to_vector<float>());
+    aie::store_v(&score[k][0][0], aie::mul(dot.to_vector<float>(), ScoreScale).to_vector<float>());
   }
   if constexpr (Valid != Keys) {
     for (int i = 0; i < Tile; ++i)
@@ -43,41 +46,64 @@ void Attend(const bfloat16* q, const bfloat16* kv, float* state) {
   }
 
   alignas(32) bfloat16 weights[KeyTiles][Tile][Tile];
-  alignas(32) float correction[Tile];
+  alignas(32) float delta[Tile], correction[Tile];
+  bool unchanged = true;
   for (int row = 0; row < Tile; ++row) {
-    float maximum = state[Q + row];
+    const float previous = state[Q + row];
+    float maximum = previous;
     for (int k = 0; k < KeyTiles; ++k) {
       const auto best = aie::reduce_max(aie::load_v<Tile>(score[k][row]));
       if (best > maximum) maximum = best;
     }
-    correction[row] = Exp(aie::broadcast<float, Tile>(state[Q + row] - maximum))[0];
+    delta[row] = previous - maximum;
+    unchanged &= previous == maximum;
     state[Q + row] = maximum;
-    auto sum = aie::zeros<float, Tile>();
-    for (int k = 0; k < KeyTiles; ++k) {
-      auto p = Exp(aie::sub(aie::load_v<Tile>(score[k][row]), maximum));
+    // exp2 returns BF16, the same precision consumed by the value GEMM.
+    // Use those same weights for the FP32 denominator.
+    auto sum = aie::zeros<float, 2 * Tile>();
+    for (int k = 0; k < KeyTiles; k += 2) {
+      auto scores = aie::concat(aie::load_v<Tile>(score[k][row]), aie::load_v<Tile>(score[k + 1][row]));
+      auto p = aie::exp2(aie::max(aie::sub(scores, maximum), -126.0f));
       if constexpr (Valid != Keys) {
-        if (k == KeyTiles - 1) {
-          for (int j = Valid % Tile; j < Tile; ++j) p[j] = 0.0f;
-        }
+        if (k * Tile + 2 * Tile > Valid)
+          for (int j = (Valid > k * Tile ? Valid - k * Tile : 0); j < 2 * Tile; ++j)
+            p[j] = bfloat16(0.0f);
       }
-      sum = aie::add(sum, p);
-      aie::store_v(weights[k][row], aie::accum<accfloat, Tile>(p).to_vector<bfloat16>());
+      aie::store_v(weights[k][row], p.extract<Tile>(0));
+      aie::store_v(weights[k + 1][row], p.extract<Tile>(1));
+      sum = aie::add(sum, aie::accum<accfloat, 2 * Tile>(p).to_vector<float>());
     }
-    state[Q + Tile + row] = state[Q + Tile + row] * correction[row] + aie::reduce_add(sum);
+    correction[row] = aie::reduce_add(sum);
   }
+  const auto rebased = unchanged ? aie::broadcast<float, Tile>(1.0f)
+      : aie::accum<accfloat, Tile>(aie::exp2(aie::max(aie::load_v<Tile>(delta), -126.0f))).to_vector<float>();
+  auto denominator = aie::accum<accfloat, Tile>(aie::load_v<Tile>(correction));
+  denominator = aie::mac(denominator, aie::load_v<Tile>(state + Q + Tile), rebased);
+  aie::store_v(state + Q + Tile, denominator.to_vector<float>());
+  aie::store_v(correction, rebased);
 
   const auto* v = kv + Keys * Width;
   for (int f = 0; f < FeatureTiles; ++f) {
-    Mmul partial;
-    for (int k = 0; k < KeyTiles; ++k)
-      partial.mac(aie::load_v<64>(&weights[k][0][0]), aie::load_v<64>(v + (f * KeyTiles + k) * 64));
-    const auto block = partial.to_vector<float>();
-    for (int row = 0; row < Tile; ++row) {
-      auto* dest = state + row * Width + f * Tile;
-      auto total = aie::accum<accfloat, Tile>(block.template extract<Tile>(row));
-      total = aie::mac(total, aie::load_v<Tile>(dest), correction[row]);
-      aie::store_v(dest, total.to_vector<float>());
+    auto partial = aie::zeros<accfloat, 64>();
+    for (int k = 0; k < KeyTiles; ++k) {
+      const auto p = aie::load_v<64>(&weights[k][0][0]);
+      const auto value = aie::load_v<64>(v + (f * KeyTiles + k) * 64);
+      // The small probabilities lose precision to the shared BFP exponent.
+      // Restore their residual before adding the weighted value to FP32 state.
+      const auto a = Split(p, unit);
+      const auto b = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::transpose(value, Tile, Tile)));
+      partial = ::mac_8x8_8x8T_conf(a.hi, b, partial, 0, 0, 0);
+      partial = ::mac_8x8_8x8T_conf(a.lo, b, partial, 0, 0, 0);
     }
+    const auto block = partial.to_vector<float>();
+    aie::Utils::unroll_times<Tile>([&](auto row) {
+      auto* dest = state + row * Width + f * Tile;
+      const auto x = block.template extract<Tile>(row);
+      const auto previous = aie::load_v<Tile>(dest);
+      const auto total = unchanged ? aie::add(x, previous)
+          : aie::mac(aie::accum<accfloat, Tile>(x), previous, correction[row]).template to_vector<float>();
+      aie::store_v(dest, total);
+    });
   }
 }
 }  // namespace

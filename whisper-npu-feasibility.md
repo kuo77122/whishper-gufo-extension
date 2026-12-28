@@ -659,3 +659,19 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" \
 ```
 
 原始數字在本機 `own-encoder-attn/`。發行門檻是相同 NPU 投影、CPU decoder 與音檔下，完整轉錄的 P50／P95 均可重現地領先 Gufo CPU attention，並通過雙語 FLEURS 與跨窗驗證。AMD 資產只用作額外效能對照。
+
+### 自製核心接入 NPU＋CPU，比較完整轉錄
+
+先用 AIE 的 `exp2` 取代多項式近似，將相同 JFK attention 探針從約 138 ms 降到 29.9 ms；64-key 區塊再降到 26.3 ms。最終保留 128-key 區塊、最後一批把四個 head 分給八欄、以及 value 投影的 BFP 殘差補償。再次用真機量 15 次，JFK 單算子的 P50／P95 為 **21.71／22.16 ms**，同組 Gufo CPU 為 **21.43／22.49 ms**，相對 L2 **0.544%**。直接把兩個矩陣乘法改成未補償的 BFP，試驗誤差達 1.767%；在 score 路徑也做補償反而慢，不保留這兩條變體。128-key 版產出的 `encoder_attention_v2.xclbin` 與 `encoder_attention_v2.insts` 不與初版混用。
+
+三個 HTTP 服務固定 `--whisper-cpu-decoder --whisper-timestamps`，只在 `--whisper-encoder-attention` 切換 `cpu`、`native`、`amd`。`cpu` 可指向空的設計目錄；`native` 只需要本專案編譯的 encoder 資產，兩者均不載入 AMD 融合 attention。暖機後每組交替量 10 次：
+
+| 音檔 | Gufo CPU P50／P95 | 自製 NPU P50／P95 | AMD NPU P50／P95 |
+| --- | ---: | ---: | ---: |
+| JFK 11 秒 | 1,052／1,070 ms | 1,203／1,210 ms | 636／639 ms |
+| 30 秒 | 1,268／1,272 ms | 1,439／1,442 ms | 852／855 ms |
+| 41.86 秒 | 2,374／2,392 ms | 2,710／2,717 ms | 1,548／1,552 ms |
+
+每筆均核對 encoder 與 decoder 的執行證據；三個音檔在三條路徑的轉錄文字均相同，41.86 秒檔均有跨過 30 秒的原生時間戳。在同一檔另開 `GUFO_NPU_PROFILE=1` 單跑 JFK，32 次 attention 後的輸出投影，`npu` 欄的中位數是 CPU attention **0.653 ms**、自製版 **2.964 ms**，累計差約 **78 ms**；該欄含等待，不等於純硬體算時。單算子接近 CPU，整體卻仍慢約 13–14%。下一輪應先比較自製 attention 與 Gufo GEMM 共用派送上下文的成本，不以單算子成績判定可發行。此輪未執行全量 FLEURS，不改預設。
+
+重跑時將 `bench/compare_npu_attention.py` 的 `--cpu`、`--native`、`--amd` 分別指向三個 Gufo `/v1/audio/transcriptions`；`--amd` 可省略。逐筆 HTTP 資料與 projection profile 放在本機 `own-encoder-attn/{final-http.jsonl,profile-*.log}`。
