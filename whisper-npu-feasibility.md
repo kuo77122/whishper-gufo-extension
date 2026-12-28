@@ -549,3 +549,22 @@ LD_LIBRARY_PATH="$ROCM/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 | 41.86 秒 | 1,556／1,561 ms | 1,432／1,433 ms |
 
 NPU＋HIP 在這組比 NPU＋CPU 快約 **2–10%**，仍落後上表的 Vulkan。此組主要量到短音檔的 encoder 上限，以及長音檔的 decode 節省；不能代替雙語 FLEURS 或 iGPU 共跑驗收。原始 HTTP 資料在本機 `rocm-hip/ab/` 的 CPU 第一輪和 `hip-final.tsv`。
+
+HIP 的完整 FLEURS 結果：英文 350 筆 WER **6.691%**（OpenAI FP32 **6.794%**）；華語 349 筆 CER **7.883%**（參考 **7.915%**），繁簡統一後 **7.763%**（參考 **7.795%**）。雙語均通過 0.5 個百分點門檻；每筆均核對 NPU encoder 和 HIP decoder 的執行證據。三筆台灣華語前兩筆正確，第三筆與 OpenAI FP32 誤認相同。本機資料為 `fleurs/{en_us,cmn_hans_cn}/hip-decoder-full.json`。
+
+Qwen3-4B Vulkan 共跑短測，每種轉錄路徑各跑 4 輪 JFK（不含暖機），在相同 LLM 設定下先 CPU、後 HIP。LLM prefill 同時啟動轉錄時，CPU／HIP 轉錄 P50 為 **878／904 ms**，LLM 首字 **518／518 ms**；LLM 已在生成時，轉錄 **1,024／1,051 ms**，LLM 生成 **70.2／71.0 token/s**。這組未重現 HIP 的單跑轉錄收益，也沒測出兩條路徑的 LLM 指標有明顯差距；樣本少，不能據此推論 HIP 不會搶 GPU。需要讓出 iGPU 時，仍選 NPU＋CPU。原始資料在本機 `rocm-hip/{cpu,hip}-contention-check.jsonl`。
+
+### 純 HIP encoder：先量 1,500 列 BF16 投影
+
+用 Gufo v0.45.0 的 Qwen HIP GEMM 規劃器作實驗對照；未把內部 Qwen 實作加為擴充相依。輸入／權重使用 BF16、輸出 FP32，固定 1,500 列，以第 0 層真實 Whisper 權重量 30 次熱機 GPU 事件。每個形狀取首、中、末列及輸出欄抽樣，與 CPU 用同一批 BF16 數值做 FP64 點積，相對 L2 均小於 `1e-4`。
+
+| 投影 | hipBLASLt 候選序 0 | 候選序 4（Gufo 同形狀選擇） |
+| --- | ---: | ---: |
+| QKV | 2.67 ms | 0.49 ms |
+| Attention 輸出 | 0.90 ms | 0.16 ms |
+| FFN up | 3.59 ms | 0.77 ms |
+| FFN down | 3.55 ms | 0.67 ms |
+
+選錯候選序，四次投影就會從約 **2.1 ms** 增到 **10.7 ms**。這還沒計算 attention、正規化、GELU 或裝置往返，不能視為整個 encoder 的速度。候選序依 hipBLASLt 版本及形狀而異，不跨平台硬套。原始數值與程式放在本機 `rocm-hip/encoder-gemm.{log,hip}`。
+
+HIP 專用 64 維 head 的融合 attention 用 BF16 WMMA 連接 QK、線上 softmax 和 PV，不把整張分數矩陣寫回 GPU 全域記憶體。同一份 1,500 列、20 head 的 QKV，attention P50 **1.68 ms**、對 Gufo CPU 參考相對 L2 **0.061%**。接回正規化、四次投影、GELU 和 residual 後，第 0 層熱機 P50／P95 約 **4.62／4.67 ms**，通過該層 FP32 門檻（相對 L2 ≤2%、cosine ≥0.999）。這只驗證一層，不把 `4.62 × 32` 當成全 encoder 的實測。原始資料在 `rocm-hip/encoder-layer.log`。
