@@ -1,8 +1,8 @@
 # Whisper large-v3-turbo 在 Gufo／AMD XDNA 2 的可行性
 
-**大目標：讓 Gufo 原生的 Whisper Turbo 擴充在 Strix Halo 上以 XDNA 2 跑 encoder 與 decoder 的主要模型運算，端到端追平並力求超過同機 whisper.cpp Vulkan，同時讓 iGPU 可留給其他工作。** 優先沿用 Gufo 的 NPU 核心、權重池和派送；現成路徑不夠快時，再做專用核心。CPU 負責音訊前處理、tokenizer、取樣、解碼控制與服務，不默默接手主要模型運算。whisper.cpp、FastFlowLM、FlexML、ONNX Runtime 和 Python 都不是正式推論相依；部署仍需 Gufo、XRT、Linux `amdxdna`、韌體與匹配的 NPU 核心。
+**大目標：讓 Gufo 原生的 Whisper Turbo 擴充在 Strix Halo 上端到端追平並力求超過同機 whisper.cpp Vulkan，同時保留不占用 iGPU 的轉錄路徑。** NPU 路徑優先沿用 Gufo 的核心、權重池和派送，並明確揭露 CPU、NPU 的模型分工。NPU＋GPU 與純 GPU 各自驗證後才決定是否納入。whisper.cpp、FastFlowLM、FlexML、ONNX Runtime 和 Python 都不是正式推論相依；NPU 路徑需要 Gufo、XRT、Linux `amdxdna`、韌體與匹配的 NPU 核心。
 
-本評估以 Linux／Strix Halo 為目標，對照 Gufo v0.45.0、whisper.cpp、OpenAI／AMD 模型檔和本機 Cohere extension。Gufo v0.45.0 未內建 Whisper；本專案的 `whisper_turbo` provider 已能從 CLI／HTTP 以 NPU 轉錄，尚未達正式品質和速度門檻。Gufo 內建 Qwen3-ASR 的 [`--npu`](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/models/qwen3-asr.md#on-the-npu) 不適用於 Whisper 權重。
+本評估以 Linux／Strix Halo 為目標，對照 Gufo v0.45.0、whisper.cpp、OpenAI／AMD 模型檔和本機 Cohere extension。Gufo v0.45.0 未內建 Whisper；本專案的 `whisper_turbo` provider 已支援 CLI／HTTP，NPU＋CPU 路徑已達第一階段的品質與速度門檻，還未追平 Vulkan。Gufo 內建 Qwen3-ASR 的 [`--npu`](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/models/qwen3-asr.md#on-the-npu) 不適用於 Whisper 權重。
 
  如果只要求在 NPU 上提供 Whisper Turbo 的轉錄 API，不一定要由 Gufo 載入，可以先採用 [FastFlowLM 的獨立服務](https://fastflowlm.com/docs/models/whisper/)。它使用自己的 [Turbo NPU 套件](https://huggingface.co/FastFlowLM/Whisper-V3-Turbo-NPU2)，不是 Gufo extension。[官方基準](https://fastflowlm.com/docs/benchmarks/whisper_results/)明列編碼器與逐 token 解碼器都用 NPU（仍有 CPU 步驟），在 Strix Halo 上量得 606 ms／編碼視窗、20.0 ms／解碼 token，6.4 秒片段端到端 1.16 秒。這是同機比較的基準，不是 Gufo 版的預測。Lemonade 的[套件支援矩陣](https://lemonade-server.ai/docs/dev/backends-reference/#support-matrix)把 Linux XDNA2 列在 FastFlowLM、`whispercpp:npu` 列在 Windows；這是 Lemonade 的發行範圍，不等於上游 whisper.cpp 不支援 Linux。
 
@@ -391,6 +391,29 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 
 **共跑假設。** NPU＋CPU 不使用 iGPU 的運算核心，但仍會和 LLM 共用記憶體頻寬與功耗。固定同一個 LLM、量化、提示詞、輸出長度與併發；比較 LLM 獨跑，再讓它分別與 Vulkan 轉錄、NPU＋CPU 轉錄共跑。每組固定暖機後量 20 次，交替組別順序，另分開記 LLM prompt prefill 與穩定逐 token 生成。單跑、共跑和品質是三項不同驗收。
 
+**重跑共載測試。** llama.cpp `b13753` 用 `--device Vulkan0 -ngl all -c 4096 --parallel 1 --no-cache-prompt` 啟動 [Qwen3-4B Q4_K_M](https://huggingface.co/Qwen/Qwen3-4B-GGUF/tree/bc640142c66e1fdd12af0bd68f40445458f3869b)；Gufo 使用 `--whisper-cpu-decoder`；whisper.cpp v1.8.4 用 Turbo Q5_0、`-t 8 -nf -nt`。用 Vulkan 裝置列表和執行中的 DRM `fdinfo` 確認兩個 Vulkan 程序都用同一個 `amdgpu` 裝置，Gufo 使用 `amdxdna`，再執行：
+
+```sh
+python3 bench/llm_contention.py \
+  --llm http://127.0.0.1:18758/completion \
+  --npu http://127.0.0.1:18759/v1/audio/transcriptions \
+  --vulkan http://127.0.0.1:18760/inference \
+  --out contention.jsonl "$ASSETS/jfk11.wav" "$ASSETS/clip30.wav"
+```
+
+每個條件首筆暖機資料標為 `round: -1`，不計入分位數。`prefill` 在送出 LLM 請求時啟動轉錄，`decode` 收到第一筆非空生成文字才啟動。生成速度是整個 128 token 回應的平均，不是只計兩個請求重疊區間的瞬時速度；`overlap_ms` 另外記錄實際重疊時間。
+
+**實測：保住 LLM 速度，不是讓轉錄更快。** 每組 20 次；兩後端在各音檔的轉錄文字一致。表中延遲為毫秒，括號前後分別是 P50／P95；生成速度為 P50。
+
+| 音檔／啟動轉錄時機 | 轉錄 NPU＋CPU | 轉錄 Vulkan | LLM 首字：獨跑／NPU＋CPU／Vulkan | LLM 生成：獨跑／NPU＋CPU／Vulkan |
+| --- | ---: | ---: | ---: | ---: |
+| JFK／prefill | 875／900 | 798／807 | 485／487 · 519／522 · 877／885 | 75.4 · 73.1 · 75.4 token/s |
+| JFK／decode | 1,023／1,029 | 739／813 | 484／486 · 485／487 · 485／488 | 75.5 · 69.9 · 61.6 token/s |
+| 30 秒／prefill | 1,251／1,263 | 955／963 | 485／487 · 519／522 · 895／905 | 75.4 · 70.3 · 75.0 token/s |
+| 30 秒／decode | 1,501／1,541 | 920／991 | 590／710 · 596／643 · 600／663 | 58.4 · 51.5 · 49.5 token/s |
+
+轉錄與 LLM 一起起跑時，NPU＋CPU 讓 LLM 首字 P50 提早約 357–376 ms；LLM 已在生成時，兩個檔案分別多保住 8.3 和 2.0 token/s。Vulkan 在這四組的轉錄延遲仍較低。30 秒 decode 組的 LLM 獨跑速度也明顯下降，原因未拆開，不將不同時段的速度相減；各組只比較交替跑出的同組結果。
+
 **階段 1B 速度驗收。** 接窗修正後重測 NPU＋CPU 的逐 token CPU 路徑，每檔暖機一次、測 5 次。五檔均快於同機先前的 FastFlowLM，品質另通過完整 FLEURS。FastFlowLM 與 Vulkan 數字來自同機不同輪；Vulkan 各檔仍較快，同輪及共跑比較分開驗證。
 
 | 音檔 | 修正接窗後 P50／P95 | 先前 FastFlowLM P50／P95 |
@@ -401,4 +424,4 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 | 30.0 秒 | 817／818 ms | 3,469／3,491 ms |
 | 41.86 秒 | 1,562／1,565 ms | 5,219／5,246 ms |
 
-下一步驗證 GPU 跑 LLM 時的兩項延遲，以及 GPU／NPU 單次交接的成本。先前 encoder 的 8×8 最小共同設計仍維持暫停；不把單層或單一算子倍率當成轉錄加速。
+下一步量 GPU／NPU 單次交接，判斷混合路徑能否縮短轉錄。先前 encoder 的 8×8 最小共同設計仍維持暫停；不把單層或單一算子倍率當成轉錄加速。
