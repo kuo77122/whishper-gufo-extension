@@ -533,3 +533,19 @@ LD_LIBRARY_PATH="$ROCM/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 ```
 
 `FOUR_LAYER_FIXTURE` 由 `bench/prepare_decoder_fixture.py --layers 4 --prompt-tokens …` 產生。第二個參數要等於產生 fixture 時的 token 數。
+
+### Gufo 可選 HIP 路徑
+
+以 HIP-enabled Gufo 啟動 `transcribe` 或 `serve asr`，加 `--whisper-hip-decoder`。它只把逐 token 解碼移到 HIP；encoder 與 cross-K/V 建置仍走 Gufo NPU。不用 decoder xclbin，也不會回退到 CPU。未編入 HIP、或同時指定 `--whisper-cpu-decoder`／`--whisper-cpu-attention` 時，會直接拒絕載入。HTTP 的 `text_decoder` 會回報 `gufo-bfpgemm-prefill+hip-w8a32-decode`、`device_type: npu+gpu` 與兩個裝置的名稱。
+
+用同一個 HIP-enabled Gufo 分別重啟兩條路徑，固定英文和原生時間戳；每檔各 1 次暖機、5 次 HTTP 量測。五檔轉錄文字一致，CLI 的 37 秒 JFK 跨窗也保留兩句和跨過 30 秒的原生段落。這是兩個先後測量的熱機服務，不是同時派送兩條路徑。
+
+| 音檔 | NPU＋CPU P50／P95 | NPU＋HIP P50／P95 |
+| --- | ---: | ---: |
+| 3.0 秒 | 594／595 ms | 583／585 ms |
+| 6.4 秒 | 634／638 ms | 611／612 ms |
+| 11.0 秒 JFK | 638／639 ms | 615／616 ms |
+| 30.0 秒 | 857／859 ms | 772／775 ms |
+| 41.86 秒 | 1,556／1,561 ms | 1,432／1,433 ms |
+
+NPU＋HIP 在這組比 NPU＋CPU 快約 **2–10%**，仍落後上表的 Vulkan。此組主要量到短音檔的 encoder 上限，以及長音檔的 decode 節省；不能代替雙語 FLEURS 或 iGPU 共跑驗收。原始 HTTP 資料在本機 `rocm-hip/ab/` 的 CPU 第一輪和 `hip-final.tsv`。

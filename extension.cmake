@@ -9,6 +9,13 @@ if(NOT TARGET XRT::xrt_coreutil)
     INTERFACE_INCLUDE_DIRECTORIES "${_whisper_xrt_headers}")
 endif()
 
+set(_whisper_hip_source)
+set(_whisper_hip_link)
+if(TARGET gufo_ext_hip)
+  set(_whisper_hip_source src/whisper_hip_decoder.hip)
+  set(_whisper_hip_link gufo_ext_hip)
+endif()
+
 gufo_extension_target(
   NAME gufo_whisper_turbo
   SOURCES
@@ -19,7 +26,8 @@ gufo_extension_target(
     src/whisper_provider.cpp
     src/whisper_text.cpp
     src/whisper_weights.cpp
-  LINK_LIBRARIES gufo_ext_runtime XRT::xrt_coreutil Threads::Threads)
+    ${_whisper_hip_source}
+  LINK_LIBRARIES gufo_ext_runtime XRT::xrt_coreutil Threads::Threads ${_whisper_hip_link})
 
 if(TARGET gufo_whisper_turbo)
   target_compile_features(gufo_whisper_turbo PRIVATE cxx_std_23)

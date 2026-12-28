@@ -6,9 +6,13 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+#include <string>
 
 namespace whisper_turbo {
 class Weights;
+#ifdef ENGINE_ENABLE_HIP
+class HipDecoder;
+#endif
 
 class Decoder {
  public:
@@ -20,7 +24,7 @@ class Decoder {
   // and its self/cross instruction streams.
   Decoder(gufo::npu::Device& device, Weights& weights,
           const std::filesystem::path& attention_design, bool cpu_attention = false,
-          bool cpu_projection = false);
+          bool cpu_projection = false, bool hip_decoder = false);
   ~Decoder();
   Decoder(const Decoder&) = delete;
   Decoder& operator=(const Decoder&) = delete;
@@ -33,9 +37,14 @@ class Decoder {
   [[nodiscard]] bool UsesSharedContext() const;
   [[nodiscard]] bool UsesCpuAttention() const;
   [[nodiscard]] bool UsesCpuProjection() const;
+  [[nodiscard]] bool UsesHip() const;
+  [[nodiscard]] const std::string& HipDeviceName() const;
 
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
+#ifdef ENGINE_ENABLE_HIP
+  std::unique_ptr<HipDecoder> hip_;
+#endif
 };
 }  // namespace whisper_turbo

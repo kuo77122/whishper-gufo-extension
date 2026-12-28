@@ -1,0 +1,25 @@
+#pragma once
+
+#include <gufo/ext/experimental/npu.hpp>
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+
+namespace whisper_turbo {
+class Weights;
+
+class HipDecoder {
+ public:
+  HipDecoder(gufo::npu::Device& device, Weights& weights);
+  ~HipDecoder();
+  void Prepare(std::span<const float> encoder);
+  std::span<const float> Step(std::uint32_t token);
+  const std::string& DeviceName() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+}  // namespace whisper_turbo

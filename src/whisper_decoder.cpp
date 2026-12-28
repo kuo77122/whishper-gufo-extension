@@ -1,5 +1,9 @@
 #include "whisper_decoder.hpp"
 
+#ifdef ENGINE_ENABLE_HIP
+#include "whisper_hip_decoder.hpp"
+#endif
+
 #include "cpu_projection.hpp"
 #include "decoder_attention.hpp"
 #include "q8_weights.hpp"
@@ -169,14 +173,34 @@ struct Decoder::Impl {
 };
 
 Decoder::Decoder(gufo::npu::Device& device, Weights& weights,
-                 const std::filesystem::path& design, bool cpu_attention, bool cpu_projection)
-    : impl_(std::make_unique<Impl>(device, weights, design, cpu_attention || cpu_projection, cpu_projection)) {}
+                 const std::filesystem::path& design, bool cpu_attention, bool cpu_projection,
+                 bool hip_decoder) {
+  if (hip_decoder) {
+#ifdef ENGINE_ENABLE_HIP
+    hip_ = std::make_unique<HipDecoder>(device, weights);
+    return;
+#else
+    throw std::invalid_argument("Whisper HIP decoding requires a HIP-enabled Gufo build");
+#endif
+  }
+  impl_ = std::make_unique<Impl>(device, weights, design, cpu_attention || cpu_projection, cpu_projection);
+}
 Decoder::~Decoder() = default;
-bool Decoder::UsesSharedContext() const { return impl_->shared; }
-bool Decoder::UsesCpuAttention() const { return !impl_->attention; }
-bool Decoder::UsesCpuProjection() const { return impl_->q8.UsesCpu(); }
+bool Decoder::UsesSharedContext() const { return impl_ && impl_->shared; }
+bool Decoder::UsesCpuAttention() const { return impl_ && !impl_->attention; }
+bool Decoder::UsesCpuProjection() const { return impl_ && impl_->q8.UsesCpu(); }
+bool Decoder::UsesHip() const { return !impl_; }
+const std::string& Decoder::HipDeviceName() const {
+#ifdef ENGINE_ENABLE_HIP
+  if (hip_) return hip_->DeviceName();
+#endif
+  throw std::logic_error("Whisper decoder is not using HIP");
+}
 
 void Decoder::Prepare(std::span<const float> encoder) {
+#ifdef ENGINE_ENABLE_HIP
+  if (hip_) return hip_->Prepare(encoder);
+#endif
   if (encoder.size() != std::size_t(kRows) * kWidth)
     throw std::invalid_argument("Whisper decoder requires normalized [1500,1280] encoder output");
   auto& d = *impl_;
@@ -198,6 +222,9 @@ void Decoder::Prepare(std::span<const float> encoder) {
 }
 
 std::span<const float> Decoder::Step(std::uint32_t token) {
+#ifdef ENGINE_ENABLE_HIP
+  if (hip_) return hip_->Step(token);
+#endif
   auto& d = *impl_;
   if (d.position >= kPositions)
     throw std::runtime_error("Whisper decoder requires a prepared window and a free token position");

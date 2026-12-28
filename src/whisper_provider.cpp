@@ -69,17 +69,19 @@ bool Resolve(std::string_view root, std::string* error) {
 
 class Runner final : public ext::AsrRunner {
  public:
-  Runner(const fs::path& root, const fs::path& npu, bool timestamps, bool cpu_attention, bool cpu_decoder)
+  Runner(const fs::path& root, const fs::path& npu, bool timestamps, bool cpu_attention,
+         bool cpu_decoder, bool hip_decoder)
       : timestamps_(timestamps), weights_(root / "model.safetensors"),
         tokenizer_(root / "vocab.json", root / "merges.txt"),
         policy_(tokenizer_, root / "generation_config.json"), device_(gufo::npu::Device::Open()),
         attention_plan_((npu / "encoder_attn.xclbin").string(), npu / "encoder_attn.elf"),
         attention_(attention_plan_), encoder_(device_, weights_, [this](const float* qkv, float* out) {
           attention_.Run(qkv, out);
-        }), decoder_(device_, weights_, npu, cpu_attention, cpu_decoder) {}
+        }), decoder_(device_, weights_, npu, cpu_attention, cpu_decoder, hip_decoder) {}
 
   std::string ModelId() const override { return kModel; }
   std::string BackendName() const override {
+    if (decoder_.UsesHip()) return "native-xdna2+hip";
     return decoder_.UsesCpuAttention() ? "native-xdna2+cpu" : "native-xdna2";
   }
   std::size_t MaximumNewTokens() const override { return Decoder::kPositions - 4; }
@@ -194,11 +196,13 @@ class Runner final : public ext::AsrRunner {
         result->inference_provenance = ext::TranscriptionInferenceProvenance{
             .source = "whisper_turbo",
             .audio_encoder = {"gufo-bfpgemm+xrt-attention", "npu", device, true, false},
-            .text_decoder = {decoder_.UsesCpuProjection() ? "gufo-bfpgemm-prefill+cpu-vnni-decode"
+            .text_decoder = {decoder_.UsesHip() ? "gufo-bfpgemm-prefill+hip-w8a32-decode"
+                              : decoder_.UsesCpuProjection() ? "gufo-bfpgemm-prefill+cpu-vnni-decode"
                               : decoder_.UsesCpuAttention() ? "gufo-q8gemm+cpu-attention"
                               : decoder_.UsesSharedContext() ? "gufo-q8gemm+aie-attention-shared"
                                                              : "gufo-q8gemm+aie-attention",
-                             decoder_.UsesCpuAttention() ? "npu+cpu" : "npu", device, true, false}};
+                             decoder_.UsesHip() ? "npu+gpu" : decoder_.UsesCpuAttention() ? "npu+cpu" : "npu",
+                             decoder_.UsesHip() ? device + " + " + decoder_.HipDeviceName() : device, true, false}};
       }
       result->decoded = result->text;
       result->timings.total_ms = Ms(start);
@@ -235,13 +239,21 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
     const auto* cpu_decoder_option = ext::FindOption<bool>(options.provider_options, "--whisper-cpu-decoder");
     const bool cpu_decoder = cpu_decoder_option && *cpu_decoder_option;
     const bool cpu_attention = cpu_decoder || (cpu && *cpu);
+    const auto* hip_option = ext::FindOption<bool>(options.provider_options, "--whisper-hip-decoder");
+    const bool hip_decoder = hip_option && *hip_option;
+    if (hip_decoder && cpu_attention)
+      throw std::invalid_argument("--whisper-hip-decoder cannot be combined with the Whisper CPU options");
+#ifndef ENGINE_ENABLE_HIP
+    if (hip_decoder)
+      throw std::invalid_argument("--whisper-hip-decoder requires a HIP-enabled Gufo build");
+#endif
     const auto require = [&](const fs::path& path) {
       if (!fs::is_regular_file(dir / path))
         throw std::runtime_error("missing NPU asset " + (dir / path).string());
     };
     require("encoder_attn.xclbin");
     require("encoder_attn.elf");
-    if (!cpu_attention) {
+    if (!cpu_attention && !hip_decoder) {
       const bool shared = fs::is_regular_file(dir / "decoder_shared.xclbin");
       if (shared) {
         require("decoder_shared_dispatch.so");
@@ -255,7 +267,7 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
         require("self_attention_" + std::to_string(i) + ".insts");
     }
     const auto* timestamps = ext::FindOption<bool>(options.provider_options, "--whisper-timestamps");
-    return std::make_unique<Runner>(root, dir, timestamps && *timestamps, cpu_attention, cpu_decoder);
+    return std::make_unique<Runner>(root, dir, timestamps && *timestamps, cpu_attention, cpu_decoder, hip_decoder);
   } catch (const std::exception& e) {
     if (error) *error = e.what();
     return nullptr;
