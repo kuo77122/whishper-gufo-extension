@@ -26,12 +26,15 @@ class DecoderAttention {
 
   DecoderAttention(gufo::npu::Device& device, const std::filesystem::path& dir, int self_rows)
       : split_bf16_(std::filesystem::is_regular_file(dir / "decoder_attention_bf16x2.xclbin")),
-        program_(gufo::npu::Program::Load(device, dir / (split_bf16_ ? "decoder_attention_bf16x2.xclbin"
-                                                                  : "decoder_attention.xclbin"))),
+        header_(std::filesystem::is_regular_file(dir / "decoder_attention_header.xclbin")),
+        program_(gufo::npu::Program::Load(device, dir / (header_ ? "decoder_attention_header.xclbin"
+                                                        : split_bf16_ ? "decoder_attention_bf16x2.xclbin"
+                                                                      : "decoder_attention.xclbin"))),
         path_(dir),
         cross_(program_.LoadInstructions(dir / "cross_attention.insts")),
         q_(program_.Allocate(kHeads * kQueryStride * sizeof(float), 3)),
         out_(program_.Allocate(kWidth * sizeof(float), 5)), self_rows_(self_rows) {
+    if (header_ && split_bf16_) throw std::runtime_error("choose one decoder attention xclbin layout");
     (void)SelfStream(self_rows);
   }
 
@@ -41,7 +44,7 @@ class DecoderAttention {
 
   void SetCrossCache(std::size_t layer, std::span<const float> cache) {
     if (layer == cross_kv_.size())
-      cross_kv_.push_back(program_.Allocate(kHeads * kHeadStride * sizeof(float), 4));
+      cross_kv_.push_back(program_.Allocate(kHeads * HeadStride() * sizeof(float), 4));
     auto& packed = cross_kv_.at(layer);
     Pack(packed.as<float>(), cache, kSourceRows);
     packed.ToDevice();
@@ -70,7 +73,7 @@ class DecoderAttention {
     auto& cache = sequence_kv_[layer];
     const auto memory = cache.as<float>();
     for (int head = 0; head < kHeads; ++head) {
-      const auto offset = head * kHeadStride + position * (2 * kHeadDim);
+      const auto offset = head * HeadStride() + HeaderWords() + position * (2 * kHeadDim);
       auto* target = memory.data() + offset;
       const auto* src = row_kv + head * kHeadDim;
       PackRow(target, src);
@@ -110,8 +113,10 @@ class DecoderAttention {
     return *stream;
   }
 
-  static std::size_t SelfCacheBytes(int rows) {
-    return ((kHeads - 1) * kHeadStride + SelfChunks(rows) * kChunk) * sizeof(float);
+  [[nodiscard]] int HeaderWords() const { return header_ ? kChunk : 0; }
+  [[nodiscard]] int HeadStride() const { return kHeadStride + HeaderWords(); }
+  [[nodiscard]] std::size_t SelfCacheBytes(int rows) const {
+    return ((kHeads - 1) * HeadStride() + HeaderWords() + SelfChunks(rows) * kChunk) * sizeof(float);
   }
 
   static std::uint16_t Bf16(float value) {
@@ -145,7 +150,7 @@ class DecoderAttention {
     const int padded = (rows + kChunkRows - 1) / kChunkRows * kChunkRows;
     gufo::npu::host::ParallelFor(kHeads, 1, [&](std::size_t first, std::size_t last) {
       for (auto head = first; head < last; ++head) {
-        auto* target = dst.data() + head * kHeadStride;
+        auto* target = dst.data() + head * HeadStride() + HeaderWords();
         for (int row = 0; row < rows; ++row) {
           const auto* item = src.data() + row * 2 * kWidth + head * kHeadDim;
           PackRow(target, item);
@@ -157,16 +162,18 @@ class DecoderAttention {
     });
   }
 
-  Timing Run(const gufo::npu::Instructions& inst, const gufo::npu::Buffer& cache,
+  Timing Run(const gufo::npu::Instructions& inst, gufo::npu::Buffer& cache,
              const float* query, int rows, float* result, Clock::time_point start) {
-    auto q = q_.as<float>();
+    auto memory = header_ ? cache.as<float>() : q_.as<float>();
+    const int stride = header_ ? HeadStride() : kQueryStride;
     for (int head = 0; head < kHeads; ++head) {
-      auto* target = q.data() + head * kQueryStride;
+      auto* target = memory.data() + head * stride;
       std::copy_n(query + head * kHeadDim, kHeadDim, target);
       target[kHeadDim] = static_cast<float>(rows);
-      std::fill(target + kHeadDim + 1, target + kQueryStride, 0.0f);
+      if (header_)
+        cache.ToDevice(head * stride * sizeof(float), kQueryStride * sizeof(float));
     }
-    q_.ToDevice();
+    if (!header_) q_.ToDevice();
     const auto dispatched = Clock::now();
     program_.Start(inst, {&q_, &cache, &out_}).Wait();
     const auto complete = Clock::now();
@@ -176,7 +183,7 @@ class DecoderAttention {
             Ms(Clock::now() - complete).count()};
   }
 
-  const bool split_bf16_;
+  const bool split_bf16_, header_;
   gufo::npu::Program program_;
   const std::filesystem::path path_;
   std::array<std::optional<gufo::npu::Instructions>, 28> self_;

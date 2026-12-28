@@ -221,6 +221,7 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
     const auto* override_dir = ext::FindOption<std::string>(options.provider_options, "--whisper-npu-designs");
     const fs::path dir = override_dir ? fs::path(*override_dir) : root / "npu";
     if (!fs::is_regular_file(dir / "decoder_attention_bf16x2.xclbin") &&
+        !fs::is_regular_file(dir / "decoder_attention_header.xclbin") &&
         !fs::is_regular_file(dir / "decoder_attention.xclbin"))
       throw std::runtime_error("missing decoder NPU xclbin under " + dir.string());
     for (const auto* name : {"encoder_attn.xclbin", "encoder_attn.elf",

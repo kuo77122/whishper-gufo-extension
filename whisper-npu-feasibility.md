@@ -297,10 +297,17 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 
 重跑 AIE 圖：用 `decoder_attention_partition4` 建出四欄 attention；用同版 Gufo Q8Gemm 設定 `COLS=4`、`n_cols=COLS` 建出 `aie.mlir` 和 `input_with_addresses.mlir`。執行 `bench/merge_decoder_design.py Q8_AIE_MLIR Q8_PLACED_MLIR ATTENTION_MLIR`，再用 `aiecc --get-xclbin --get-npu-cpp --npu-cpp-emit-dispatch-shim` 產生共同映像和派送程式。主機側的四欄 Q8 打包與借用同一個 `Program` 目前僅在本機 `partition-probe/shared` 探針，尚未接入正式 provider；不宣稱 Gufo CLI 或 HTTP 已套用這條路徑。
 
+### 共用上下文：四欄 attention 每欄改跑兩個 worker
+
+每欄兩個 worker 若分開接 Q 與 K/V，shim 需要至少三條 MM2S 通道，超過編譯器回報的兩條上限。改讓每個 head 把 Q 與有效 key 數放在 K/V 緩衝區的第一個 DMA 區塊；每個 worker 只用一條輸入通道，Q 每步同步，K/V 不重傳。用 `decoder_attention_header` 建置這個 4 欄 × 2 worker 圖。
+
+同一個共用上下文探針用新圖跑四層、17 token、暖機後 34 筆：cross-attention P50 從 **38.410 降到 23.189 ms**，每 token P50／P95 從 **45.659／46.316 降到 29.827／30.346 ms**；末步相對 FP32 logits L2 仍為 **1.657%**。用存放在相同位置、可獨立執行的新圖檢查 1、16、17、448 keys，並由 Gufo CLI 確認 JFK 及兩段 NPU 執行證據。**29.827 ms 是共用上下文探針，不是目前 provider 的速度**；provider 仍分開開啟 Q8Gemm 與 attention。
+
 ### 品質冒煙測試與接窗
 
 - [FLEURS 固定版 `70bb2e8`](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd)：沿用 Cohere 的選檔方式，每個句子 ID 取 `test.tsv` 第一筆。去重後英文 350 筆、華語 349 筆。`bench/fleurs.py run` 收集 HTTP 結果（可強制檢查真機 provenance），`reference` 用 `openai-whisper==20250625` 跑 Turbo FP32，兩邊都是固定語言、greedy、純文字。`compare` 對資料集參考答案評分，只對齊相同錄音、完整分割才判定是否比參考高超過 0.5 個百分點。
 - 5 欄 FP32、8 欄 BF16 分拆和 OpenAI 各跑兩筆作冒煙測試：英文 WER 同為 12.12%（包含「100%」與英文原文寫法差異）；華語 CER 同為 0%。這不是完整分割分數，不判定通過。
+- 完整 NPU 評估首輪遇到 HTTP 500，未產出可評分的完整結果。`--resume` 現可從逐筆保存的檢查點續跑；已驗證保留既有錄音且拒絕不同 backend 設定。
 - [數位產業署 Taiwan-Tongues-ASR-CE 台灣華語樣本](https://huggingface.co/datasets/adi-gov-tw/Taiwan-Tongues-ASR-CE-dataset-zhtw-sample/tree/ae716234c7188e2b87431b7c1a8a18036819b334) 固定 `test-000000000` 至 `test-000000002`。8 欄 FP32 與 OpenAI 都辨識出前兩筆（繁簡差異），第三筆「納入經常性的辦理事項」兩邊都誤認。保留這三筆，不把參考模型也出錯等同逐字正確。
 - 跨窗檔長 37 秒：在 0 和 26 秒插入兩次 11 秒 JFK，第二句橫跨 30 秒。固定切點漏掉第二句開頭；重讀未確認的窗尾後，兩句都完整、不重複，原生段落為 0–10.38、25–36.38 秒（第二段早於已知音訊起點約 1 秒，不等於字級對齊）。8 欄 FP32 及 BF16 分拆路徑均通過 CLI 端到端回歸。
 
@@ -317,4 +324,4 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 
 **速度門檻。** 同一台 Strix Halo、同一批約 3、6–10、30 秒及跨 30 秒音檔，暖機後用 HTTP 從送出到完整回應量測，分開記 P50／P95。固定語言、時間戳與解碼條件；不能對齊的量化、token 數及解碼選項須揭露。跨後端速度比較以相近轉錄品質為前提。此前 JFK 的 Vulkan 407 ms 與 FastFlowLM 1,202 ms 是已測對照，不是所有音檔的通用門檻。
 
-**優化順序。** 1A 已通過；1B 已跑通 Gufo CLI／HTTP 和段落時間戳，但還沒通過完整品質與速度驗收。先拆解 attention 後兩次輸出投影的交替派送成本，再改善 encoder 投影精度。先前共用 GEMM／attention 的共同設計維持暫停；不宣稱共用派送已成功。每次記錄保留與淘汰的做法，不把單層或單一算子倍率當成轉錄加速。
+**優化順序。** 1A 已通過；1B 已跑通 Gufo CLI／HTTP 和段落時間戳，但還沒通過完整品質與速度驗收。新的 decoder 專用共用上下文已通過真機四層驗證；下一步接入 provider 做端到端對照，另處理 encoder 精度。先前 encoder 的 8×8 最小共同設計仍維持暫停；不把單層或單一算子倍率當成轉錄加速。
