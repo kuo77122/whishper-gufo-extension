@@ -327,6 +327,12 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 
 重跑時在 `gufo transcribe` 或 `gufo serve asr` 加 `--whisper-cpu-attention`。`--whisper-npu-designs` 仍要提供 encoder 的 xclbin 與 ELF，可不放 decoder 專用 xclbin 或指令流；實際驗證過這個目錄配置。Gufo 本身的 BfpGemm 和 Q8Gemm 資產仍需安裝。
 
+### 淘汰縮短 encoder 補零視窗的直接做法
+
+初步把短檔的 log-mel 補到下一個 128-frame 級距再加 128 frames，縮短 encoder 和 decoder cross K/V；短視窗改用 Gufo CPU encoder attention，保留 NPU 矩陣投影。JFK 以 640 個 encoder rows 仍轉錄出原句；6.4 秒測例縮到 384 rows 後反覆輸出同一個未完成的短語，未縮窗對照沒有重複。30 秒完整窗仍走 1,500 rows；41.86 秒的共跑試驗逾時，未取得可比較的結果。
+
+因為有可重現的文字退步，這個變體沒有併入 CLI／HTTP。重建原路徑後，6.4 秒的輸出與改動前逐字一致，並確認回到 1,500 rows。當時和完整品質評估共跑，未採這輪延遲。實驗差異和原始結果保存在本機 `compact-window/experiment.patch` 與 `compact-window/clip6.4.json`。
+
 ### 品質冒煙測試與接窗
 
 - [FLEURS 固定版 `70bb2e8`](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd)：沿用 Cohere 的選檔方式，每個句子 ID 取 `test.tsv` 第一筆。去重後英文 350 筆、華語 349 筆。`bench/fleurs.py run` 收集 HTTP 結果（可強制檢查真機 provenance），`reference` 用 `openai-whisper==20250625` 跑 Turbo FP32，兩邊都是固定語言、greedy、純文字。`compare` 對資料集參考答案評分，只對齊相同錄音、完整分割才判定是否比參考高超過 0.5 個百分點。
