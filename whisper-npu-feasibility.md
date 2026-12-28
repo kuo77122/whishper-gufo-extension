@@ -353,10 +353,17 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 
 兩層卷積的交錯微基準只省 **0.6–1.1 ms P50**，不足以為這個改動保留另一套卷積資料路徑；已撤回，重新建置後 JFK 仍正確。測試與完整品質評估共跑，未當作端到端延遲。原始數值及暫存差異保存在本機 `exact-conv/{results.log,conv.results,experiment.patch}`。
 
+### 純文字長音檔也用 timestamp token 找接窗位置
+
+41.86 秒測例原本用固定 30 秒切點，純文字輸出漏了第二窗開頭的「At the end of the week, the groups」。即使不要求對外輸出時間戳，超過 30 秒也改用模型的 timestamp token 推進視窗。只有 `--whisper-timestamps` 才會在結果中列出原生段落。
+
+用 CPU 逐 token decoder 驗證：41.86 秒純文字模式找回跨窗開頭，文字與時間戳模式逐字一致，且不輸出段落；時間戳模式有跨過 30 秒的原生段落。37 秒 JFK 雙句都完整，11 秒 JFK 仍為原本的 26 個文字 token。先前 41.86 秒速度表使用固定切點，有漏字，**不當作新版的速度驗收數字**。
+
 ### 品質冒煙測試與接窗
 
 - [FLEURS 固定版 `70bb2e8`](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd)：沿用 Cohere 的選檔方式，每個句子 ID 取 `test.tsv` 第一筆。去重後英文 350 筆、華語 349 筆。`bench/fleurs.py run` 收集 HTTP 結果（可強制檢查真機 provenance），`reference` 用 `openai-whisper==20250625` 跑 Turbo FP32，兩邊都是固定語言、greedy、純文字。`compare` 對資料集參考答案評分，只對齊相同錄音、完整分割才判定是否比參考高超過 0.5 個百分點。
 - 5 欄 FP32、8 欄 BF16 分拆和 OpenAI 各跑兩筆作冒煙測試：英文 WER 同為 12.12%（包含「100%」與英文原文寫法差異）；華語 CER 同為 0%。這不是完整分割分數，不判定通過。
+- 混合版完整 FLEURS 英文 350 筆已驗收：CPU attention＋NPU 投影 WER **6.691%**，CPU 逐 token decoder **6.704%**，OpenAI FP32 **6.794%**；兩個版本均在門檻內。華語分開評分，不使用英文分數代替。
 - 完整 NPU 評估首輪遇到 HTTP 500，未產出可評分的完整結果。`--resume` 現可從逐筆保存的檢查點續跑；已驗證保留既有錄音且拒絕不同 backend 設定。
 - [數位產業署 Taiwan-Tongues-ASR-CE 台灣華語樣本](https://huggingface.co/datasets/adi-gov-tw/Taiwan-Tongues-ASR-CE-dataset-zhtw-sample/tree/ae716234c7188e2b87431b7c1a8a18036819b334) 固定 `test-000000000` 至 `test-000000002`。8 欄 FP32 與 OpenAI 都辨識出前兩筆（繁簡差異），第三筆「納入經常性的辦理事項」兩邊都誤認。保留這三筆，不把參考模型也出錯等同逐字正確。
 - 跨窗檔長 37 秒：在 0 和 26 秒插入兩次 11 秒 JFK，第二句橫跨 30 秒。固定切點漏掉第二句開頭；重讀未確認的窗尾後，兩句都完整、不重複，原生段落為 0–10.38、25–36.38 秒（第二段早於已知音訊起點約 1 秒，不等於字級對齊）。8 欄 FP32 及 BF16 分拆路徑均通過 CLI 端到端回歸。

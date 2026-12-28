@@ -141,6 +141,9 @@ class Runner final : public ext::AsrRunner {
       result->mel_frames = mel.frames;
       result->language = request.language.value_or("");
       std::vector<float> window(std::size_t(Encoder::kFrames) * Encoder::kMelBins);
+      // Long recordings need model timestamp tokens to place the next
+      // window even when the caller only asked for the transcript.
+      const bool timed_decode = timestamps_ || mel.frames > Encoder::kFrames;
       for (std::size_t offset = 0; offset < mel.frames;) {
         if (cancelled()) return fail("Whisper transcription cancelled");
         const auto rows = std::min(mel.frames - offset, std::size_t(Encoder::kFrames));
@@ -153,7 +156,7 @@ class Runner final : public ext::AsrRunner {
         phase = Clock::now();
         decoder_.Prepare(encoded);
         auto decoded = policy_.Run(decoder_, result->language, request.context,
-                                   request.max_new_tokens, timestamps_ ? rows : 0, cancelled);
+                                   request.max_new_tokens, timed_decode ? rows : 0, cancelled);
         result->timings.text_decoder_ms += Ms(phase);
         result->language = decoded.language;
         if (!decoded.text.empty() && !result->text.empty() && decoded.text.front() != ' ' &&
@@ -161,15 +164,17 @@ class Runner final : public ext::AsrRunner {
           result->text += ' ';
         result->text += decoded.text;
         result->generated_ids.insert(result->generated_ids.end(), decoded.tokens.begin(), decoded.tokens.end());
-        for (auto& segment : decoded.segments) {
-          result->segments.push_back({
-              .start = (offset + segment.begin_frame) / 100.0,
-              .end = (offset + segment.end_frame) / 100.0,
-              .text = std::move(segment.text), .speaker = std::nullopt});
+        if (timestamps_) {
+          for (auto& segment : decoded.segments) {
+            result->segments.push_back({
+                .start = (offset + segment.begin_frame) / 100.0,
+                .end = (offset + segment.end_frame) / 100.0,
+                .text = std::move(segment.text), .speaker = std::nullopt});
+          }
         }
-        auto advance = timestamps_ ? decoded.advance_frames : rows;
+        auto advance = timed_decode ? decoded.advance_frames : rows;
         const bool more = offset + rows < mel.frames;
-        if (timestamps_ && more && advance == rows &&
+        if (timed_decode && more && advance == rows &&
             (!decoded.segments.empty() || decoded.text.empty())) {
           // A fixed 30 s cut can hide the first words of speech still in
           // progress at the edge. Re-read the tail after the last emitted
