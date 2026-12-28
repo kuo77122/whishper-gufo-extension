@@ -363,9 +363,9 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 
 - [FLEURS 固定版 `70bb2e8`](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd)：沿用 Cohere 的選檔方式，每個句子 ID 取 `test.tsv` 第一筆。去重後英文 350 筆、華語 349 筆。`bench/fleurs.py run` 收集 HTTP 結果（可強制檢查真機 provenance），`reference` 用 `openai-whisper==20250625` 跑 Turbo FP32，兩邊都是固定語言、greedy、純文字。`compare` 對資料集參考答案評分，只對齊相同錄音、完整分割才判定是否比參考高超過 0.5 個百分點。
 - 5 欄 FP32、8 欄 BF16 分拆和 OpenAI 各跑兩筆作冒煙測試：英文 WER 同為 12.12%（包含「100%」與英文原文寫法差異）；華語 CER 同為 0%。這不是完整分割分數，不判定通過。
-- 混合版完整 FLEURS 英文 350 筆已驗收：CPU attention＋NPU 投影 WER **6.691%**，CPU 逐 token decoder **6.704%**，OpenAI FP32 **6.794%**；兩個版本均在門檻內。華語分開評分，不使用英文分數代替。
+- 兩條混合路徑均通過完整 FLEURS 門檻。英文 350 筆：CPU attention＋NPU 投影 WER **6.691%**，CPU 逐 token decoder **6.704%**，OpenAI FP32 **6.794%**。華語 349 筆：CER 依序 **7.883%／7.923%／7.915%**；以 OpenCC `t2s` 統一繁簡後為 **7.763%／7.803%／7.795%**。華語唯一超過 30 秒的錄音（句子 ID `1795`）用新版接窗分別重跑並重算，兩條路徑的分數均不變。
 - 完整 NPU 評估首輪遇到 HTTP 500，未產出可評分的完整結果。`--resume` 現可從逐筆保存的檢查點續跑；已驗證保留既有錄音且拒絕不同 backend 設定。
-- [數位產業署 Taiwan-Tongues-ASR-CE 台灣華語樣本](https://huggingface.co/datasets/adi-gov-tw/Taiwan-Tongues-ASR-CE-dataset-zhtw-sample/tree/ae716234c7188e2b87431b7c1a8a18036819b334) 固定 `test-000000000` 至 `test-000000002`。8 欄 FP32 與 OpenAI 都辨識出前兩筆（繁簡差異），第三筆「納入經常性的辦理事項」兩邊都誤認。保留這三筆，不把參考模型也出錯等同逐字正確。
+- [數位產業署 Taiwan-Tongues-ASR-CE 台灣華語樣本](https://huggingface.co/datasets/adi-gov-tw/Taiwan-Tongues-ASR-CE-dataset-zhtw-sample/tree/ae716234c7188e2b87431b7c1a8a18036819b334) 固定 `test-000000000` 至 `test-000000002`。兩條混合路徑和 OpenAI 都辨識出前兩筆（繁簡差異）；第三筆「納入經常性的辦理事項」都誤認，CPU 逐 token 路徑與 OpenAI 的誤認逐字相同。保留這三筆，不把參考模型也出錯等同逐字正確。
 - 跨窗檔長 37 秒：在 0 和 26 秒插入兩次 11 秒 JFK，第二句橫跨 30 秒。固定切點漏掉第二句開頭；重讀未確認的窗尾後，兩句都完整、不重複，原生段落為 0–10.38、25–36.38 秒（第二段早於已知音訊起點約 1 秒，不等於字級對齊）。8 欄 FP32 及 BF16 分拆路徑均通過 CLI 端到端回歸。
 
 ## 階段目標與驗收
@@ -381,4 +381,24 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 
 **速度門檻。** 同一台 Strix Halo、同一批約 3、6–10、30 秒及跨 30 秒音檔，暖機後用 HTTP 從送出到完整回應量測，分開記 P50／P95。固定語言、時間戳與解碼條件；不能對齊的量化、token 數及解碼選項須揭露。跨後端速度比較以相近轉錄品質為前提。此前 JFK 的 Vulkan 407 ms 與 FastFlowLM 1,202 ms 是已測對照，不是所有音檔的通用門檻。
 
-**優化順序。** 1A 已通過；1B 已跑通 Gufo CLI／HTTP、段落時間戳和選用的共用 decoder 上下文，但還沒通過完整品質與速度驗收。用同輪三後端進行隔離負載對照前，先驗收完整 FLEURS，並縮短 encoder 路徑、檢查累積的投影誤差。先前 encoder 的 8×8 最小共同設計仍維持暫停；不把單層或單一算子倍率當成轉錄加速。
+### 多後端發行條件
+
+| 路徑 | 先驗證什麼 | 納入發行的條件 |
+| --- | --- | --- |
+| NPU＋CPU | NPU 編碼、CPU 逐 token 解碼，讓 iGPU 跑 LLM。對照 iGPU 同時跑 LLM 和 Vulkan 轉錄 | 保留單跑數據；共跑時同時報轉錄 P50／P95、LLM 首 token 延遲和生成 tokens/s，不用其中一個數字掩蓋另一個的退步 |
+| NPU＋GPU | 在 encoder／decoder 交界交接一次；分開計 iGPU、NPU 與張量交接時間 | 等品質相近且有可重現的整體收益，再加為可選後端。不在每層切換裝置 |
+| 純 GPU | 同機、同檔對照 whisper.cpp Vulkan | 只有超過 Vulkan，且不犧牲品質與尾端延遲，才納入；Vulkan 不成為 NPU＋CPU 的必要相依 |
+
+**共跑假設。** NPU＋CPU 不使用 iGPU 的運算核心，但仍會和 LLM 共用記憶體頻寬與功耗。固定同一個 LLM、量化、提示詞、輸出長度與併發；比較 LLM 獨跑，再讓它分別與 Vulkan 轉錄、NPU＋CPU 轉錄共跑。每組固定暖機後量 20 次，交替組別順序，另分開記 LLM prompt prefill 與穩定逐 token 生成。單跑、共跑和品質是三項不同驗收。
+
+**階段 1B 速度驗收。** 接窗修正後重測 NPU＋CPU 的逐 token CPU 路徑，每檔暖機一次、測 5 次。五檔均快於同機先前的 FastFlowLM，品質另通過完整 FLEURS。FastFlowLM 與 Vulkan 數字來自同機不同輪；Vulkan 各檔仍較快，同輪及共跑比較分開驗證。
+
+| 音檔 | 修正接窗後 P50／P95 | 先前 FastFlowLM P50／P95 |
+| --- | ---: | ---: |
+| 3.0 秒 | 584／584 ms | 822／907 ms |
+| 6.4 秒 | 623／625 ms | 1,358／1,388 ms |
+| 11.0 秒 JFK | 637／638 ms | 1,202／1,210 ms |
+| 30.0 秒 | 817／818 ms | 3,469／3,491 ms |
+| 41.86 秒 | 1,562／1,565 ms | 5,219／5,246 ms |
+
+下一步驗證 GPU 跑 LLM 時的兩項延遲，以及 GPU／NPU 單次交接的成本。先前 encoder 的 8×8 最小共同設計仍維持暫停；不把單層或單一算子倍率當成轉錄加速。
