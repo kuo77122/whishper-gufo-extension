@@ -704,3 +704,30 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_context
 ```
 
 `$DESIGNS` 是上一節全八欄的 attention 產物。探針只在建置目錄內修補 Gufo BFP 以借用 `Program`；不更動 Gufo 原始碼或 production extension 的派送。逐階段結果在本機 `shared-encoder/controlled-{1,2}.log`。
+
+### 全八欄共用上下文：warm switch
+
+保留同一個 XRT 硬體上下文，先用滿八欄做 Gufo BFP，再單獨派送切換交易，在同一上下文用滿八欄跑自製 attention，切回後執行 O 投影。用 [FastFlowLM v1.0.16 的 launchlib](https://github.com/ROCm/FastFlowLM/tree/v1.0.16/flm-dev-kit/aie2p-launchlib/whisper_encoder) **在建置時產生**兩個配置交易；不載入其 Whisper 核心、權重或推論引擎。探針將配置交易與算子分開派送，沒有測控制封包或合併交易的效能。重建任何一個映像都要重產切換交易。
+
+同一組 JFK 第 0 層、相同 QKV 和 O 權重、同一版全八欄 NPU 核心，重啟程序做兩輪，每輪每組 20 次。下表量 `QKV＋bias → attention → O 投影` 的 P50／P95（ms），不是整段轉錄：
+
+| 配置 | 第一輪 | 第二輪 |
+| --- | ---: | ---: |
+| 兩個硬體上下文 | 29.57／29.92 | 29.67／30.08 |
+| 同一上下文，warm switch | 25.62／26.01 | 25.63／26.15 |
+| Warm switch＋直接打包 | 24.64／25.05 | 24.69／25.04 |
+| Gufo CPU attention | 22.94／23.67 | 22.91／23.83 |
+
+去程與回程切換的 P50 分別約 **0.86／0.39–0.42 ms**。O 投影從約 **3.41 降到 0.92 ms**；warm switch＋直接打包較分離上下文快約 **17%**，但仍比 CPU attention 慢 **7–8%**。JFK 第 0 層的三種 NPU 路徑中間張量逐值相同，對 CPU attention 的相對 L2 為 **0.562%**。再跑隔離的第 20 層：同一與分離上下文的輸出仍相同，但兩者對 CPU 的相對 L2 為 **2.296%**，未通過此探針的 1% 門檻。這是自製核心的數值差異，不是 warm switch 引入的差異。
+
+先保留為效能探針，不更動預設，也不當成端到端或全量 FLEURS 驗收。下一輪應先量準自製 attention 第 20 層誤差來自哪個階段，再比較更大的 key 區塊是否能提速。
+
+```sh
+sh bench/build_encoder_warm.sh "$GUFO_SOURCE_DIR" "$FLM_SOURCE_DIR" \
+  "$IRON_VENV" "$XCLBINUTIL" "$WARM_DESIGNS"
+(cd "$WARM_DESIGNS" && sha256sum --check warm.sha256)
+sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_context" \
+  "$FIXTURE" "$WARM_DESIGNS/mm" "$WARM_DESIGNS/attn" 20 "$WARM_DESIGNS/switch"
+```
+
+逐階段資料在本機 `warm-encoder/repro-{jfk-1,jfk-2,layer20,partition}.log`。沿用前節的 `WHISPER_BENCH_ENCODER_CONTEXT=ON` 建置；靜態分欄對照仍可用。
