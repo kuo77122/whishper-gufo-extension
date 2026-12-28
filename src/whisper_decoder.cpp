@@ -18,6 +18,29 @@ using Q8 = gufo::npu::Q8Gemm;
 constexpr int kWidth = Encoder::kWidth, kRows = Encoder::kRows;
 constexpr int kHidden = 5120, kLayers = 4;
 constexpr auto kEmbedding = "model.decoder.embed_tokens.weight";
+constexpr auto kSharedDesign = "decoder_shared.xclbin";
+constexpr auto kSharedDispatch = "decoder_shared_dispatch.so";
+constexpr std::size_t kDecoderArena = std::size_t(208) << 20;
+
+template<class Gemm>
+Gemm OpenProjection(gufo::npu::Device& device, const std::filesystem::path& design, bool shared) {
+  if (!shared) return Gemm::Open(device, gufo::npu::FindDesign("q8gemm"), kDecoderArena);
+  if constexpr (requires { Gemm::OpenDesign(device, design / kSharedDesign, design / kSharedDispatch, 4, kDecoderArena); }) {
+    return Gemm::OpenDesign(device, design / kSharedDesign, design / kSharedDispatch, 4, kDecoderArena);
+  } else {
+    throw std::runtime_error("shared Whisper decoder requires Gufo's Q8Gemm OpenDesign interface");
+  }
+}
+
+template<class Gemm>
+gufo::npu::Program* BorrowProgram(Gemm& gemm, bool shared) {
+  if (!shared) return nullptr;
+  if constexpr (requires { gemm.program(); }) {
+    return &gemm.program();
+  } else {
+    throw std::runtime_error("shared Whisper decoder requires Gufo's Q8Gemm Program interface");
+  }
+}
 
 struct Norm {
   Norm(Weights& source, const std::string& name)
@@ -77,10 +100,10 @@ struct Layer {
 
 struct Decoder::Impl {
   Impl(gufo::npu::Device& device, Weights& weights, const std::filesystem::path& design)
-      : checkpoint(weights),
-        q8(Q8::Open(device, gufo::npu::FindDesign("q8gemm"), std::size_t(208) << 20)),
+      : checkpoint(weights), shared(std::filesystem::is_regular_file(design / kSharedDesign)),
+        q8(OpenProjection<Q8>(device, design, shared)),
         bfp(Bfp::Open(device, gufo::npu::FindDesign("bfpgemm"), std::size_t(32) << 20)),
-        attention(device, design, kPositions), norm(weights, "model.decoder.layer_norm"),
+        attention(device, design, kPositions, BorrowProgram(q8, shared)), norm(weights, "model.decoder.layer_norm"),
         positions(weights.Read("model.decoder.embed_positions.weight", {kPositions, kWidth})),
         token_id(whisper_bench::UploadQ8(q8, kVocab, kWidth, weights.Read(kEmbedding, {kVocab, kWidth}))) {
     layers.reserve(kLayers);
@@ -91,6 +114,7 @@ struct Decoder::Impl {
   }
 
   Weights& checkpoint;
+  bool shared;
   Q8 q8;
   Bfp bfp;
   whisper_bench::DecoderAttention attention;
@@ -110,6 +134,7 @@ Decoder::Decoder(gufo::npu::Device& device, Weights& weights,
                  const std::filesystem::path& design)
     : impl_(std::make_unique<Impl>(device, weights, design)) {}
 Decoder::~Decoder() = default;
+bool Decoder::UsesSharedContext() const { return impl_->shared; }
 
 void Decoder::Prepare(std::span<const float> encoder) {
   if (encoder.size() != std::size_t(kRows) * kWidth)

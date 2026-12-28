@@ -295,13 +295,21 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 
 真機跑四層、17 個連續的指定 token，保留 FP32 gates；另驗 self 快取在 1、16 和 448 keys 的邊界。17-token 暖機後 34 個樣本：末步 logits 相對 FP32 L2 **1.657%**，cross-attention P50 38.410 ms，兩次 Q8 輸出投影合計 P50 約 1.177 ms，每 token P50／P95 **45.659／46.316 ms**。共用上下文消除了輸出投影中大部分等待，但只留四欄給 attention，該算子仍比單獨八欄 BF16 慢。此輪基準與 FLEURS 品質評估共跑，不拿來當隔離負載的端到端成績。
 
-重跑 AIE 圖：用 `decoder_attention_partition4` 建出四欄 attention；用同版 Gufo Q8Gemm 設定 `COLS=4`、`n_cols=COLS` 建出 `aie.mlir` 和 `input_with_addresses.mlir`。執行 `bench/merge_decoder_design.py Q8_AIE_MLIR Q8_PLACED_MLIR ATTENTION_MLIR`，再用 `aiecc --get-xclbin --get-npu-cpp --npu-cpp-emit-dispatch-shim` 產生共同映像和派送程式。主機側的四欄 Q8 打包與借用同一個 `Program` 目前僅在本機 `partition-probe/shared` 探針，尚未接入正式 provider；不宣稱 Gufo CLI 或 HTTP 已套用這條路徑。
+重跑這輪 AIE 圖：用 `decoder_attention_partition4` 建出四欄 attention；用同版 Gufo Q8Gemm 設定 `COLS=4`、`n_cols=COLS` 建出 `aie.mlir` 和 `input_with_addresses.mlir`。執行 `bench/merge_decoder_design.py Q8_AIE_MLIR Q8_PLACED_MLIR ATTENTION_MLIR`，再用 `aiecc --get-xclbin --get-npu-cpp --npu-cpp-emit-dispatch-shim` 產生共同映像和派送程式。這輪的四欄 Q8 打包與共用 `Program` 只在本機 `partition-probe/shared` 探針執行。
 
 ### 共用上下文：四欄 attention 每欄改跑兩個 worker
 
 每欄兩個 worker 若分開接 Q 與 K/V，shim 需要至少三條 MM2S 通道，超過編譯器回報的兩條上限。改讓每個 head 把 Q 與有效 key 數放在 K/V 緩衝區的第一個 DMA 區塊；每個 worker 只用一條輸入通道，Q 每步同步，K/V 不重傳。用 `decoder_attention_header` 建置這個 4 欄 × 2 worker 圖。
 
-同一個共用上下文探針用新圖跑四層、17 token、暖機後 34 筆：cross-attention P50 從 **38.410 降到 23.189 ms**，每 token P50／P95 從 **45.659／46.316 降到 29.827／30.346 ms**；末步相對 FP32 logits L2 仍為 **1.657%**。用存放在相同位置、可獨立執行的新圖檢查 1、16、17、448 keys，並由 Gufo CLI 確認 JFK 及兩段 NPU 執行證據。**29.827 ms 是共用上下文探針，不是目前 provider 的速度**；provider 仍分開開啟 Q8Gemm 與 attention。
+同一個共用上下文探針用新圖跑四層、17 token、暖機後 34 筆：cross-attention P50 從 **38.410 降到 23.189 ms**，每 token P50／P95 從 **45.659／46.316 降到 29.827／30.346 ms**；末步相對 FP32 logits L2 仍為 **1.657%**。用存放在相同位置、可獨立執行的新圖檢查 1、16、17、448 keys，並由 Gufo CLI 確認 JFK 及兩段 NPU 執行證據。**29.827 ms 是共用上下文探針，不是 provider 的速度**；那輪 provider 驗證仍分開開啟 Q8Gemm 與 attention。
+
+### 共用上下文接入 Gufo CLI／HTTP
+
+套用 `bench/patches/gufo-v0.45.0-shared-q8.patch` 於 Gufo v0.45.0，讓既有 Q8Gemm 能載入四欄投影設計並借出同一個 `Program`。`sh bench/build_shared_decoder.sh GUFO_SOURCE IRON_VENV XCLBINUTIL DESIGNS` 產出合併 xclbin、Gufo Q8 派送函式庫和 29 條 attention 指令流；encoder 仍用原本的兩個 attention 資產。把這個目錄傳給 Gufo 的 `--whisper-npu-designs`。CLI／HTTP 的 decoder 執行證據會回報 `gufo-q8gemm+aie-attention-shared`。未套用 Gufo 補丁仍可跑獨立設計；指定共用資產會明確報錯，不會偷偷改走另一條路徑。
+
+同輪 JFK HTTP 各暖機一次、測 5 次：獨立八欄 BF16 P50／P95 為 2.728／2.764 秒，共用上下文為 **1.462／1.802 秒**，P50 改善 **1.87×**。兩者逐字輸出相同。這輪 CPU 同時跑 OpenAI 參考評估，不能取代無其他負載的同輪三後端比較；共用版仍未追上先前同機 JFK 的 FastFlowLM 1.202 秒及 Vulkan 0.407 秒。
+
+重建後，約 3、6.4、11、30、41.86 秒五檔各做一次 HTTP 冒煙測試，均有兩段 NPU 執行證據；牆鐘依序 0.970、1.317、1.471、3.236、4.910 秒。這些只是單次值，沒有拿長檔個別較快值宣稱通過速度門檻。
 
 ### 品質冒煙測試與接窗
 
@@ -324,4 +332,4 @@ BF16 路徑通過 1、16、17 和 448 個 self keys 的真機檢查。JFK 短檔
 
 **速度門檻。** 同一台 Strix Halo、同一批約 3、6–10、30 秒及跨 30 秒音檔，暖機後用 HTTP 從送出到完整回應量測，分開記 P50／P95。固定語言、時間戳與解碼條件；不能對齊的量化、token 數及解碼選項須揭露。跨後端速度比較以相近轉錄品質為前提。此前 JFK 的 Vulkan 407 ms 與 FastFlowLM 1,202 ms 是已測對照，不是所有音檔的通用門檻。
 
-**優化順序。** 1A 已通過；1B 已跑通 Gufo CLI／HTTP 和段落時間戳，但還沒通過完整品質與速度驗收。新的 decoder 專用共用上下文已通過真機四層驗證；下一步接入 provider 做端到端對照，另處理 encoder 精度。先前 encoder 的 8×8 最小共同設計仍維持暫停；不把單層或單一算子倍率當成轉錄加速。
+**優化順序。** 1A 已通過；1B 已跑通 Gufo CLI／HTTP、段落時間戳和選用的共用 decoder 上下文，但還沒通過完整品質與速度驗收。用同輪三後端進行隔離負載對照前，先驗收完整 FLEURS，並縮短 encoder 路徑、檢查累積的投影誤差。先前 encoder 的 8×8 最小共同設計仍維持暫停；不把單層或單一算子倍率當成轉錄加速。

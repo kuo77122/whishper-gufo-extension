@@ -187,7 +187,9 @@ class Runner final : public ext::AsrRunner {
         result->inference_provenance = ext::TranscriptionInferenceProvenance{
             .source = "whisper_turbo",
             .audio_encoder = {"gufo-bfpgemm+xrt-attention", "npu", device, true, false},
-            .text_decoder = {"gufo-q8gemm+aie-attention", "npu", device, true, false}};
+            .text_decoder = {decoder_.UsesSharedContext() ? "gufo-q8gemm+aie-attention-shared"
+                                                          : "gufo-q8gemm+aie-attention",
+                             "npu", device, true, false}};
       }
       result->decoded = result->text;
       result->timings.total_ms = Ms(start);
@@ -220,7 +222,10 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
     if (!options.projector_path.empty()) throw std::invalid_argument("Whisper does not take --mmproj");
     const auto* override_dir = ext::FindOption<std::string>(options.provider_options, "--whisper-npu-designs");
     const fs::path dir = override_dir ? fs::path(*override_dir) : root / "npu";
-    if (!fs::is_regular_file(dir / "decoder_attention_bf16x2.xclbin") &&
+    const bool shared = fs::is_regular_file(dir / "decoder_shared.xclbin");
+    if (shared && !fs::is_regular_file(dir / "decoder_shared_dispatch.so"))
+      throw std::runtime_error("missing shared decoder dispatch library under " + dir.string());
+    if (!shared && !fs::is_regular_file(dir / "decoder_attention_bf16x2.xclbin") &&
         !fs::is_regular_file(dir / "decoder_attention_header.xclbin") &&
         !fs::is_regular_file(dir / "decoder_attention.xclbin"))
       throw std::runtime_error("missing decoder NPU xclbin under " + dir.string());

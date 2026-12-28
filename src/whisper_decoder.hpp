@@ -29,6 +29,7 @@ class Decoder {
   void Prepare(std::span<const float> encoder);
   // Append one token and return its FP32 logits, valid until the next call.
   std::span<const float> Step(std::uint32_t token);
+  [[nodiscard]] bool UsesSharedContext() const;
 
  private:
   struct Impl;
