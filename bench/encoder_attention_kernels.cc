@@ -11,6 +11,24 @@ alignas(32) constexpr bfloat16 Identity[64] = {
     1,0,0,0,0,0,0,0, 0,1,0,0,0,0,0,0, 0,0,1,0,0,0,0,0, 0,0,0,1,0,0,0,0,
     0,0,0,0,1,0,0,0, 0,0,0,0,0,1,0,0, 0,0,0,0,0,0,1,0, 0,0,0,0,0,0,0,1};
 
+// Rebasing multiplies everything accumulated for earlier key blocks. The
+// hardware exp2 approximation is fine for individual weights on the probe
+// fixtures, but its error is amplified when used for this common factor.
+__attribute__((noinline)) aie::vector<float, Tile> Rebase(aie::vector<float, Tile> delta) {
+  const auto x = aie::max(delta, -126.0f);
+  const auto n = aie::to_fixed<int32_t>(aie::add(x, -0.5f));
+  const auto f = aie::sub(x, aie::to_float(n));
+  const auto power = aie::upshift(aie::add(n, 127), 23).cast_to<float>();
+  const auto p1 = aie::mac(aie::accum<accfloat, Tile>(aie::broadcast<float, Tile>(0.240226507f)),
+                           f, 0.055504109f).to_vector<float>();
+  const auto p2 = aie::mac(aie::accum<accfloat, Tile>(aie::broadcast<float, Tile>(0.693147181f)),
+                           f, p1).to_vector<float>();
+  const auto p = aie::mac(aie::accum<accfloat, Tile>(aie::broadcast<float, Tile>(1.0f)),
+                          f, p2).to_vector<float>();
+  const auto factor = aie::mul(p, power).to_vector<bfloat16>();
+  return aie::accum<accfloat, Tile>(factor).to_vector<float>();
+}
+
 struct Block {
   v64bfp16ebs8 hi, lo;
 };
@@ -76,7 +94,7 @@ void Attend(const bfloat16* q, const bfloat16* kv, float* state) {
     correction[row] = aie::reduce_add(sum);
   }
   const auto rebased = unchanged ? aie::broadcast<float, Tile>(1.0f)
-      : aie::accum<accfloat, Tile>(aie::exp2(aie::max(aie::load_v<Tile>(delta), -126.0f))).to_vector<float>();
+      : Rebase(aie::load_v<Tile>(delta));
   auto denominator = aie::accum<accfloat, Tile>(aie::load_v<Tile>(correction));
   denominator = aie::mac(denominator, aie::load_v<Tile>(state + Q + Tile), rebased);
   aie::store_v(state + Q + Tile, denominator.to_vector<float>());
@@ -88,12 +106,13 @@ void Attend(const bfloat16* q, const bfloat16* kv, float* state) {
     for (int k = 0; k < KeyTiles; ++k) {
       const auto p = aie::load_v<64>(&weights[k][0][0]);
       const auto value = aie::load_v<64>(v + (f * KeyTiles + k) * 64);
-      // The small probabilities lose precision to the shared BFP exponent.
-      // Restore their residual before adding the weighted value to FP32 state.
+      // Recover the first-order residual of each operand lost to BFP's shared
+      // exponent. The product of the two small residuals is omitted.
       const auto a = Split(p, unit);
-      const auto b = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::transpose(value, Tile, Tile)));
-      partial = ::mac_8x8_8x8T_conf(a.hi, b, partial, 0, 0, 0);
-      partial = ::mac_8x8_8x8T_conf(a.lo, b, partial, 0, 0, 0);
+      const auto b = Split(aie::transpose(value, Tile, Tile), unit);
+      partial = ::mac_8x8_8x8T_conf(a.hi, b.lo, partial, 0, 0, 0);
+      partial = ::mac_8x8_8x8T_conf(a.hi, b.hi, partial, 0, 0, 0);
+      partial = ::mac_8x8_8x8T_conf(a.lo, b.hi, partial, 0, 0, 0);
     }
     const auto block = partial.to_vector<float>();
     aie::Utils::unroll_times<Tile>([&](auto row) {

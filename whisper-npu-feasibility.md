@@ -731,3 +731,21 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_context
 ```
 
 逐階段資料在本機 `warm-encoder/repro-{jfk-1,jfk-2,layer20,partition}.log`。沿用前節的 `WHISPER_BENCH_ENCODER_CONTEXT=ON` 建置；靜態分欄對照仍可用。
+
+### 第 20 層誤差拆解：softmax 重縮放與 V 的殘差
+
+固定第 20 層 Gufo BFP 投影後的 QKV，比較真機 attention 輸出對 Gufo CPU 參考的相對 L2。每次只換一個算子，QK 保持 BF16 乘法與 FP32 累加：
+
+| NPU 變體 | 相對 L2 |
+| --- | ---: |
+| 原融合核心 | 2.296% |
+| 只補 V 的 BFP 殘差 | 1.831% |
+| 只把兩處硬體 exp2 換成純量多項式 | 1.426% |
+| 純量多項式＋V 殘差 | 0.219% |
+| 向量多項式只算區塊間重縮放＋V 殘差 | 0.742% |
+
+前兩個單項對照定位到 `PV` 的 V 共享指數量化，以及線上 softmax 的 exp2 近似；不改 QK 就能將原本的第 20 層誤差降到 1% 以下。只把**區塊內**權重換成向量多項式（同樣補 V 殘差），第 20 層仍為 **1.544%**。因此探針改用向量多項式計算**區塊間**重縮放，區塊內仍用硬體 exp2；`PV` 同時補權重和 V 的一階殘差，不算兩個殘差的乘積。
+
+重新建置後，warm switch＋直接打包在 JFK 第 0／20 層的 P50／P95 分別為 **25.84／26.18 ms**、**26.35／26.95 ms**；同輪 CPU attention 為 **22.75／23.76 ms**、**22.92／24.32 ms**（每組 20 次）。逐層餵入前一層的 FP32 參考輸出，32 個探針有 **29 個通過**；第 27／29／30 層仍為 **1.177%／1.121%／1.136%**。這三層把區塊內權重也換成向量多項式後降到 **0.301–0.338%**，但單算 attention 就要 **39.66–40.03 ms P50**，不採用。這是獨立逐層對照，沒量跨層誤差累積或 FLEURS；不調降 1% 門檻、不更動轉錄後端。
+
+重跑：用前節命令重建映像與切換交易。`encoder_context` 可在 `WARM_SWITCH_DIR` 後加一個輸出路徑，保存 Gufo 投影後的 FP32 QKV（`[1500,3840]`）；接著用 `npu_encoder_attention QKV_DUMP DESIGN_DIR 20` 單量 attention。測第 n 層時，將 `prepare_encoder_fixture.py --layers 32` 產生的第 n−1 層 `y.f32` 作為第 n 層的 `x.f32`。本機記錄在 `warm-encoder/corrected-*.log` 和 `warm-encoder/polynomial-all-layer_*.log`。

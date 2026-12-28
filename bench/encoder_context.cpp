@@ -51,9 +51,9 @@ struct Samples {
 
 int main(int argc, char** argv) {
   try {
-    if (argc != 5 && argc != 6)
-      throw std::invalid_argument("usage: encoder_context FIXTURE_DIR BFP_DESIGNS FULL_ATTENTION_DIR ITERATIONS [WARM_SWITCH_DIR]");
-    const bool warm = argc == 6;
+    if (argc < 5 || argc > 7)
+      throw std::invalid_argument("usage: encoder_context FIXTURE_DIR BFP_DESIGNS FULL_ATTENTION_DIR ITERATIONS [WARM_SWITCH_DIR [QKV_DUMP]]");
+    const bool warm = argc >= 6;
     const std::filesystem::path fixture(argv[1]), design(argv[2]), attention_design(argv[3]);
     const std::string_view arg(argv[4]);
     int iterations = 0;
@@ -133,6 +133,12 @@ int main(int argc, char** argv) {
     };
     run(&split);
     const auto expected_qkv = qkv, expected_attended = attended, expected_output = actual;
+    if (argc == 7) {
+      std::ofstream dump(argv[6], std::ios::binary);
+      if (!dump.write(reinterpret_cast<const char*>(expected_qkv.data()),
+                      static_cast<std::streamsize>(expected_qkv.size() * sizeof(float))))
+        throw std::runtime_error("could not write QKV fixture");
+    }
     if (!std::ranges::all_of(expected_output, [](float f) { return std::isfinite(f); }) ||
         std::ranges::none_of(expected_output, [](float f) { return f != 0.0f; }))
       throw std::runtime_error("invalid reference output");
