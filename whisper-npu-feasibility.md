@@ -568,3 +568,19 @@ Qwen3-4B Vulkan 共跑短測，每種轉錄路徑各跑 4 輪 JFK（不含暖機
 選錯候選序，四次投影就會從約 **2.1 ms** 增到 **10.7 ms**。這還沒計算 attention、正規化、GELU 或裝置往返，不能視為整個 encoder 的速度。候選序依 hipBLASLt 版本及形狀而異，不跨平台硬套。原始數值與程式放在本機 `rocm-hip/encoder-gemm.{log,hip}`。
 
 HIP 專用 64 維 head 的融合 attention 用 BF16 WMMA 連接 QK、線上 softmax 和 PV，不把整張分數矩陣寫回 GPU 全域記憶體。同一份 1,500 列、20 head 的 QKV，attention P50 **1.68 ms**、對 Gufo CPU 參考相對 L2 **0.061%**。接回正規化、四次投影、GELU 和 residual 後，第 0 層熱機 P50／P95 約 **4.62／4.67 ms**，通過該層 FP32 門檻（相對 L2 ≤2%、cosine ≥0.999）。這只驗證一層，不把 `4.62 × 32` 當成全 encoder 的實測。原始資料在 `rocm-hip/encoder-layer.log`。
+
+### 純 HIP：32 層 encoder 與完整轉錄探針
+
+同一個 HIP 程序計算兩層卷積、32 層 encoder、cross-K/V 和四層 W8A32 decoder。資料在 GPU 端跨階段傳遞；CPU 沿用 Gufo 擴充的濾波器、tokenizer、時間戳規則和 greedy 選 token。以預先讀入的 16 kHz PCM 為輸入，計時含 log-mel、所有模型運算、每步 logits 回傳和接窗，不含音檔 I/O、模型載入、HTTP。兩次獨立啟動，每次每檔暖機一次、量六次；兩次所有檔案的文字逐字相同。
+
+| 音檔 | 純 HIP 探針第一輪 P50／P95 | 純 HIP 探針第二輪 P50／P95 | 先前 Vulkan HTTP P50／P95 |
+| --- | ---: | ---: | ---: |
+| 3.0 秒 | 193／194 ms | 192／193 ms | 388／389 ms |
+| 6.4 秒 | 224／224 ms | 223／224 ms | 414／416 ms |
+| 11.0 秒 JFK | 226／227 ms | 226／226 ms | 420／423 ms |
+| 30.0 秒 | 392／393 ms | 394／395 ms | 726／727 ms |
+| 41.86 秒 | 664／665 ms | 669／674 ms | 834／835 ms |
+
+在 JFK 的穩定兩輪中，完整 HIP encoder 約 **152 ms**、cross-K/V 約 **1.7 ms**、含原生時間戳的 token 迴圈約 **72 ms**。另一次獨立 encoder 探針受負載波動，P50／P95 為 **191／305 ms**；最慢值不能忽略。該探針 encoder 輸出對固定 FP32 參考相對 L2 約 5.15%。JFK 的轉錄與其他路徑相同，跨 30 秒測例保住窗界附近的句子；部分短檔仍有窗尾文字差異。
+
+這是完整**推論**，不是同輪 HTTP 勝負，也未完成純 HIP 的雙語 FLEURS。要納入發行，必須把同一套核心接進 Gufo，再以同輪 HTTP 和相同品質門檻驗證。探針與結果保存在本機 `rocm-hip/{full-encoder.hip,full-encoder-kernels.hpp,full-whisper-set*.log}`。
