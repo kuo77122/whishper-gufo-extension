@@ -962,3 +962,11 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_block_w
 12 個程序、36 次共用派送全部與分離版不一致。這是固定輸入的 attention 張量差異，不是轉錄錯誤率。**可排除 BFP 運算或多次往返才觸發；問題第一次用 BFP 映像的上下文載入 cascade 就會發生。** 目前仍未分離「手動套用的 cascade 配置交易」和「BFP 映像或上下文本身」；下一個鑑別對照是在 cascade 自己的上下文重播它的配置交易，而不執行 BFP。正式路徑不變。
 
 重跑：沿用前節命令，最後三個參數改成 `"$WARM_BUNDLE" 1 first`（或 `roundtrip`、`after-bfp`），並把迭代數改為 `3`。輸出 `fixed_qkv` 比對結果，不報效能；有差異時返回 `1`。紀錄：本機 `cascade-warm/fixed-{clean,drain}-*.log`。
+
+#### 原生 cascade 上下文重播：相同切換交易可保持逐值一致
+
+`native-replay` 不載入 BFP；先在 cascade 自己的映像和緩衝區上比對兩次固定 QKV，再在同一上下文提交與 `first` 相同的 `to_attn.txn`。原始與補完 DMA 等待的資產各重開兩次，每次檢查三次：**12 次全部逐值一致**。交錯跑的 `first` 控制組則 **6 次都有差異**，相對 L2 為 17.78%–20.54%。
+
+兩個 xclbin 的 kernel XML 完全相同，分割區宣告皆為從欄 0 起的八欄；啟動時載入的 PDI 內容不同（BFP 114,192 bytes；cascade 433,312 bytes）。因此同一份交易能在已由 cascade 初始化的上下文重播，卻不足以讓 BFP 初始狀態得到等效結果；這還不能定位遺漏了哪一步初始化。
+
+不把 warm switch 接進正式路徑。若續查，限定比較兩套映像的啟動配置與 `to_attn.txn` 的覆蓋範圍；修到逐值一致後，四層 P50 和 P95 都至少下降 10% 才排端到端驗收。使用前節命令，模式改成 `native-replay`。紀錄：本機 `cascade-warm/replay-{clean,drain}-*.log`。

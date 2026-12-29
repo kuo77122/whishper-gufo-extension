@@ -198,10 +198,11 @@ int main(int argc, char** argv) {
                   kHeads == whisper_bench::kHeads);
 #elif defined(WHISPER_BENCH_WARM_CASCADE)
     const std::string_view mode = argc == 7 ? argv[6] : "";
-    const bool fixed_qkv = mode == "first" || mode == "roundtrip" || mode == "after-bfp";
+    const bool native_replay = mode == "native-replay";
+    const bool fixed_qkv = native_replay || mode == "first" || mode == "roundtrip" || mode == "after-bfp";
     if (argc < 6 || argc > 7 || (argc == 7 && mode != "split" && !fixed_qkv))
       throw std::runtime_error("usage: encoder_block_warm FIXTURE ITERATIONS POOL_SHARES WARM_BUNDLE LAYERS "
-                               "[split|first|roundtrip|after-bfp]");
+                               "[split|first|roundtrip|after-bfp|native-replay]");
     const std::filesystem::path bundle(argv[4]);
     const bool warm_context = argc == 6;
 #else
@@ -251,12 +252,16 @@ int main(int argc, char** argv) {
 #endif
     if (requested && !use_q8 && std::string_view(requested) != "bfp")
       throw std::runtime_error("WHISPER_BENCH_ENCODER_PROJECTION must be bfp or q8");
-    const auto arena_bytes = kPackedBytesPerLayer * std::max(2u, layer_count) * (use_q8 ? 2 : 1);
+#ifndef WHISPER_BENCH_WARM_CASCADE
+    constexpr bool native_replay = false;
+#endif
+    const auto arena_bytes = native_replay ? 0 :
+        kPackedBytesPerLayer * std::max(2u, layer_count) * (use_q8 ? 2 : 1);
     std::optional<gufo::npu::BfpGemm> gemm;
     std::optional<gufo::npu::Q8Gemm> q8;
     if (use_q8)
       q8.emplace(gufo::npu::Q8Gemm::Open(device, gufo::npu::FindDesign("q8gemm"), arena_bytes));
-    else
+    else if (!native_replay)
       gemm.emplace(gufo::npu::BfpGemm::Open(device, bfp_design, arena_bytes));
     const auto project = [&](int id, const float* input, float* output) {
       if (q8) q8->Run(id, input, kRows, output);
@@ -264,7 +269,7 @@ int main(int argc, char** argv) {
     };
     std::vector<Layer> layers;
     layers.reserve(layer_count);
-    for (unsigned i = 0; i < layer_count; ++i) {
+    for (unsigned i = 0; !native_replay && i < layer_count; ++i) {
       const auto path = i == 0 ? dir : dir / ("layer_" + std::to_string(i));
       const auto upload = [&](const char* name, int n, int k) {
         auto weights = Read(path, name, std::size_t(n) * k);
@@ -282,7 +287,7 @@ int main(int argc, char** argv) {
     std::cout << std::fixed << std::setprecision(3)
               << "device=" << device.name() << " host_threads=" << host::Threads()
               << " pool_shares=" << pools << " layers=" << layer_count
-              << " projections=" << (q8 ? "q8" : "bfp")
+              << " projections=" << (q8 ? "q8" : gemm ? "bfp" : "none")
               << " arena_allocated_bytes=" << arena_bytes;
     if (gemm) std::cout << " arena_used_bytes=" << gemm->arena_used();
     std::cout << '\n';
@@ -314,11 +319,20 @@ int main(int argc, char** argv) {
     };
     const bool compare_device = true;
 #else
+#ifdef WHISPER_BENCH_WARM_CASCADE
+    std::optional<gufo::npu::Program> native_program;
+#endif
     std::optional<whisper_turbo::CascadeEncoderAttention> cascade;
 #ifdef WHISPER_BENCH_WARM_CASCADE
-    cascade.emplace(device, bundle / "attn");
+    if (native_replay) {
+      native_program.emplace(gufo::npu::Program::Load(
+          device, bundle / "attn" / whisper_turbo::CascadeEncoderAttention::Image));
+      cascade.emplace(*native_program, bundle / "attn");
+    } else {
+      cascade.emplace(device, bundle / "attn");
+    }
     std::optional<whisper_turbo::CascadeEncoderAttention> shared;
-    auto& program = gemm->program();
+    auto& program = native_replay ? *native_program : gemm->program();
     gufo::npu::Instructions to_attn, to_mm;
     const auto reconfigure = [&](const gufo::npu::Instructions& instructions) {
       const auto start = Clock::now();
@@ -327,7 +341,8 @@ int main(int argc, char** argv) {
     };
     if (warm_context || fixed_qkv) {
       to_attn = program.LoadInstructions(bundle / "switch/to_attn.txn");
-      to_mm = program.LoadInstructions(bundle / "switch/to_mm.txn");
+      if (warm_context || mode == "roundtrip")
+        to_mm = program.LoadInstructions(bundle / "switch/to_mm.txn");
     }
     if (fixed_qkv) {
       // Same nonuniform input for all epochs, independent of any BFP dispatch.
@@ -352,10 +367,11 @@ int main(int argc, char** argv) {
           throw std::runtime_error("fixed QKV probe did not dispatch BFP");
       }
       reconfigure(to_attn);
-      if (!shared) shared.emplace(program, bundle / "attn");
+      if (!native_replay && !shared) shared.emplace(program, bundle / "attn");
+      auto& candidate = native_replay ? *cascade : *shared;
       bool identical = true;
       for (int i = 0; i < iterations; ++i) {
-        shared->RunProfiled(qkvbuf.data(), attention.data());
+        candidate.RunProfiled(qkvbuf.data(), attention.data());
         std::size_t mismatches = 0;
         double error = 0.0, signal = 0.0;
         for (std::size_t j = 0; j < kElements; ++j) {
