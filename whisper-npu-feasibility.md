@@ -645,6 +645,50 @@ python3 bench/compare_whisper_backends.py \
 
 純 HIP 在這次共跑快於 Vulkan ASR，但仍拖慢同一張 iGPU 上的 LLM；優先保留 LLM 容量時，另有前述 NPU＋CPU。逐筆資料在 `rocm-hip/restart-split/coload.jsonl`（基準腳本的 `npu` 欄值在這一輪代表純 HIP，比對的是 HIP provenance）。
 
+#### 純 HIP 算子剖析：encoder 主要是 attention 與 FFN，長檔逐步解碼占比上升
+
+在 gfx1151 上以同一份最新 Gufo CLI、Turbo 權重、英文與原生時間戳測量。使用 HIP SDK 內附的 `rocprofv3` 1.4.1，擷取 GPU kernel、記憶體複製及 HIP runtime trace；每次載入一次、暖機兩次、量八次，文字與時間戳和未插樁輸出逐值比對。表中時間為單次熱機請求，不含載入，也不是 HTTP 延遲。
+
+| 音檔 | 解碼步數／encoder 窗數 | 未插樁 encoder／decoder P50 | 未插樁總 P50／P95 | 插樁總 P50／P95 |
+| --- | ---: | ---: | ---: | ---: |
+| JFK 11 秒，兩輪 | 31／1 | 148.0–148.2／55.7 ms | 204.8–205.2／205.5、364.9 ms | 212.2–212.5／213.4–213.8 ms |
+| 30 秒 | 101／1 | 150.3／178.3 ms | 331.2／332.4 ms | 350.9／386.9 ms |
+| 41.86 秒 | 152／2 | 296.4／270.0 ms | 569.6／571.5 ms | 601.6／663.7 ms |
+
+JFK 第一輪未插樁有一筆 encoder 約 308 ms，沒有剔除；第二輪未重現。插樁會改變 host 排程與等待，不能用它的尾端延遲當作正式路徑效能。
+
+**JFK 固定窗，GPU 算子時間：** 下列為各輪每請求總 GPU 時間的 P50；不是用單次派送 P50 乘上次數。分組數字不加總當成實測牆鐘。
+
+| 算子 | 派送次數／請求 | JFK（ms） |
+| --- | ---: | ---: |
+| Encoder `flash64` | 32 | 54.54–54.67 |
+| Encoder FFN down／up GEMM | 各 32 | 24.80–25.49／23.66–23.67 |
+| Encoder QKV GEMM／QKV 打包 | 各 32 | 15.72–15.99／約 5.65 |
+| Encoder GELU／`O` GEMM | 各 32 | 7.92–8.00／約 5.61 |
+| Encoder attention 輸出轉 BF16（`as_bf16`） | 32 | 約 0.78（第一輪） |
+| Decoder cross-K/V prefill（含轉型與 bias） | 9 | 約 1.68（第一輪） |
+| Decoder cross-attention／跨段合併 | 各 124 | 約 10.71／0.14（第一輪） |
+| Decoder 詞彙表投影 | 31 | 約 10.06 |
+| Decoder FFN down／up GEMV | 各 124 | 約 6.79／4.30（第一輪） |
+| Decoder layer norm（不含 final norm） | 372 | 6.78–6.90 |
+| Logits GPU→主機 | 31 | 0.19（約 6.25 µs／次，第一輪） |
+
+JFK 第一輪從 mel 上傳到最後一筆 logits 回傳，GPU 時間軸約 **210.7 ms**，kernel／複製時間區間聯集約 **199.6 ms**，未見這條 stream 有工作之區間約 **11.3 ms**。這段空隙含提交、等待、主機政策及插樁等影響，不能直接分給單一原因。30 秒的 cross-attention 與詞彙表投影分別約 **34.72／32.75 ms**，且 decoder 已比 encoder 慢；減少 logits 傳輸量本身不是大宗，若試 GPU greedy，要驗證它是否也減少每步主機等待。
+
+重跑時先用同一執行檔拿掉 profiler 量基準，再比對 JSON 的文字、時間戳和裝置執行證據。
+
+```sh
+"$ROCM_SDK/bin/rocprofv3" --kernel-trace --memory-copy-trace --hip-runtime-trace \
+  --output-format csv --output-directory "$TRACE_DIR" --output-file jfk -- \
+  "$GUFO" transcribe "$JFK_WAV" --model "$MODEL" --whisper-hip --whisper-timestamps \
+  --language en --format json --warmup 2 --repeat 8 > "$JFK_PROFILE_JSON"
+
+python3 bench/summarize_hip_operator_trace.py "$TRACE_DIR/jfk_kernel_trace.csv" \
+  "$TRACE_DIR/jfk_memory_copy_trace.csv" "$JFK_PROFILE_JSON"
+```
+
+摘要器依純 HIP encoder、prefill、decoder 的已知 kernel 提交順序分辨 GEMM/GEMV 呼叫，不以共用的底層 kernel 名稱猜投影類型；不符合預期序列就停止。原始 CSV、CLI JSON 與摘要位於本機 `rocm-hip/operator-profile/`。
+
 #### 純 HIP 待做
 
 | 待做 | 對照與驗收 |
