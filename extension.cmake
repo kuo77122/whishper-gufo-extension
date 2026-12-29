@@ -33,3 +33,6 @@ if(TARGET gufo_whisper_turbo)
   target_compile_features(gufo_whisper_turbo PRIVATE cxx_std_23)
   target_compile_options(gufo_whisper_turbo PRIVATE -O3)
 endif()
+
+install(FILES "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"
+  DESTINATION share/licenses/gufo/extensions/whisper_turbo)

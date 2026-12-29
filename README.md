@@ -67,4 +67,4 @@ The candidate uses the known-good full-window backends. It does not include the 
 
 ## License
 
-The model weights have their [own license](https://huggingface.co/openai/whisper-large-v3-turbo). Gufo and the MLIR tooling retain their upstream licenses. This repository has not yet declared a redistribution license for the extension source.
+The extension source is [MIT-licensed](LICENSE). Existing third-party notices remain in the source files. The [model weights](https://huggingface.co/openai/whisper-large-v3-turbo), Gufo and the MLIR tooling retain their own licenses.

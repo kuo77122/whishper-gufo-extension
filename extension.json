@@ -7,6 +7,7 @@
   "registration_target": "gufo_whisper_turbo",
   "depends": [],
   "platforms": ["linux"],
+  "licenses": ["LICENSE"],
   "providers": [{
     "id": "whisper-large-v3-turbo",
     "capability": "speech_recognition",
