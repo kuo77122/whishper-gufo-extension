@@ -805,3 +805,29 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_cascade
 ```
 
 要測其他變體，改用 `weights` 或 `both`，並在建置時加 `--stack-size 4096`；`--square-weights` 和 `--fused-merge` 分別開啟平方與上游融合合併。原始結果在本機 `air-cascade/{verified,stack,large,ablation}-*.log`。
+
+### 拆開局部與跨核心重縮放，隔離 FP32 PV
+
+固定前節的 BFP16 矩陣乘法和 1,500-key 遮罩。下表量第 20／27／29／30 層，每組暖機後 20 次；各變體另跑 JFK 第 0 層，並以非零 padding 驗證遮罩。所有變體的第 0 層與遮罩通過，四個後段探針仍高於 1%。
+
+| 改動 | 四層相對 L2 | 四層 P50 | 四層 P95 |
+| --- | ---: | ---: | ---: |
+| 只提高同一核心內的重縮放精度 | 1.682–2.327% | 3.90–4.27 ms | 4.40–4.79 ms |
+| 只提高跨核心合併的重縮放精度 | 1.539–2.185% | 3.84–4.14 ms | 4.39–4.61 ms |
+| 只保留 FP32 局部 PV | 2.085–3.123% | 10.98–11.36 ms | 11.49–11.77 ms |
+| 兩處重縮放改多項式＋FP32 局部 PV | 1.008–1.291% | 11.56–11.78 ms | 12.04–12.23 ms |
+
+兩處重縮放各自有影響，但只修一處都不及一起修。加上 FP32 局部 PV 後，相較前節的兩處重縮放版，四層誤差只再降 **0.022–0.024 個百分點**，P50 卻從約 **4.1–4.4 ms** 升到約 **11.6–11.8 ms**。這條路不採用；結果只排除「局部 PV 寫回 BF16」是主要剩餘誤差，尚未排除分數相減、權重量化、分母累加或最後正規化。
+
+`cascade_exp2_ablation.py` 的 `local`／`cascade` 分別改單核心內／跨核心重縮放。下例重用前一節產生的 `REBASE_KERNEL` 再加入 FP32 PV；直接使用上游 `attn_npu2.cc` 則只改 PV。此對照仍在跨核心傳輸前轉回 BF16。每個工作核心重用已完成 QK 的 Q 緩衝來放 BF16 部分輸出，避免另占 8 KiB tile SRAM。
+
+```sh
+python bench/cascade_pv_ablation.py \
+  "$MLIR_AIR_SOURCE/programming_examples/flash_attention/kernel_fusion_based/attn_npu2_seqfirst.py" \
+  "$REBASE_KERNEL" "$PV_SOURCE_DIR"
+python bench/build_encoder_cascade.py "$MLIR_AIR_SOURCE" "$CASCADE_DESIGNS" \
+  --valid-keys 1500 --kernel-source "$PV_SOURCE_DIR/pv_f32.cc" \
+  --graph-source "$PV_SOURCE_DIR/pv_f32.py"
+```
+
+執行命令與前節相同。原始資料在 `air-cascade/scope-final-*/*.log`；轉錄後端和 1% 門檻不變。

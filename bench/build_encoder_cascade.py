@@ -19,6 +19,7 @@ def main():
     parser.add_argument("--bf16", action="store_true", help="use BF16 rather than BFP16 matmuls")
     parser.add_argument("--fused-merge", action="store_true", help="enable upstream single-pass cascade merge")
     parser.add_argument("--kernel-source", type=Path, help="substitute the AIE C++ kernel for an ablation")
+    parser.add_argument("--graph-source", type=Path, help="substitute the AIR graph for an ablation")
     parser.add_argument("--stack-size", type=int, choices=(2048, 4096), default=2048)
     args = parser.parse_args()
 
@@ -28,7 +29,8 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     peano = Path(os.environ["PEANO_INSTALL_DIR"]).resolve()
     aie = Path(os.environ["MLIR_AIE_INSTALL_DIR"]).resolve()
-    spec = importlib.util.spec_from_file_location("attn_npu2_seqfirst", src / "attn_npu2_seqfirst.py")
+    graph = args.graph_source.resolve() if args.graph_source else src / "attn_npu2_seqfirst.py"
+    spec = importlib.util.spec_from_file_location("attn_npu2_seqfirst", graph)
     design = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(design)
 

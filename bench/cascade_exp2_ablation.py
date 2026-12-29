@@ -35,18 +35,37 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
     parser.add_argument('output', type=Path)
-    parser.add_argument('scope', choices=('rebase', 'weights', 'both'))
+    parser.add_argument('scope', choices=('rebase', 'local', 'cascade', 'weights', 'both'))
     parser.add_argument('--square-weights', action='store_true',
                         help='evaluate weights as exp2(x/2) squared using the hardware exp2')
     args = parser.parse_args()
-    if args.square_weights and args.scope == 'rebase':
+    if args.square_weights and args.scope not in ('weights', 'both'):
         parser.error('--square-weights requires a weight ablation')
     code = args.source.read_text()
-    if args.scope in ('rebase', 'both'):
+    if args.scope in ('rebase', 'local', 'cascade', 'both'):
         old = 'aie::exp2<bfloat16>(aie::mul(diff, log2e_vec).to_vector<float>())'
         if code.count(old) != 1:
             parser.error('expected one upstream rebase exponent call')
-        code = code.replace(old, old.replace('aie::exp2<bfloat16>', 'probe_exp2'))
+        accurate = old.replace('aie::exp2<bfloat16>', 'probe_exp2')
+        if args.scope in ('local', 'cascade'):
+            start = code.index('void exp_up_minus_u(')
+            end = code.index('\nvoid mul_r_gp(', start)
+            original = code[start:end]
+            if old not in original:
+                parser.error('expected the exponent call inside exp_up_minus_u')
+            local = original.replace('exp_up_minus_u(', 'probe_local_rebase(', 1)
+            cascade = original
+            if args.scope == 'local':
+                local = local.replace(old, accurate)
+            else:
+                cascade = cascade.replace(old, accurate)
+            code = code[:start] + cascade + local + code[end:]
+            call = 'exp_up_minus_u(up, r, sp);'
+            if code.count(call) != 2:
+                parser.error('expected local rebase calls in both fused_softmax branches')
+            code = code.replace(call, 'probe_local_rebase(up, r, sp);')
+        else:
+            code = code.replace(old, accurate)
     if args.scope in ('weights', 'both'):
         for lane in ('lo', 'hi'):
             fn = 'probe_square_exp2' if args.square_weights else 'probe_exp2'
