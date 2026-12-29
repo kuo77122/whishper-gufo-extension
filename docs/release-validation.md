@@ -11,7 +11,7 @@ This candidate follows Gufo's [extension author guide](https://github.com/gufo-o
 
 ## Evidence and limits
 
-The [benchmark report](BENCHMARKS.md) records per-language FLEURS scores for both release backends and compares their HTTP latency with FastFlowLM and whisper.cpp Vulkan. The phase-0 [baseline report](../xdna2-inference-investigation.md) retains the older measurements. The release candidate reuses those inference paths without the later optimizations.
+The [benchmark report](BENCHMARKS.md) records per-language FLEURS scores for both release backends and compares their HTTP latency with FastFlowLM and whisper.cpp Vulkan. The source release includes the benchmark runners and the full-window cascade builder, but not the exploratory diagnostics or runtime patches.
 
 Candidate smoke tests rebuilt the Gufo targets with and without HIP. The generated cascade instructions matched the frozen full-window design byte for byte. A single HIP-enabled Gufo binary passed both CLI and HTTP transcription on hardware, with matching JFK text and timestamps; the NPU-only build also matched the CLI output. Both HTTP routes rejected malformed audio with HTTP 400 and accepted the next valid request. The diagnostics reported `whisper_turbo` version 0.1.0.
 
