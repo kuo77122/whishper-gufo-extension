@@ -41,6 +41,11 @@ constexpr std::size_t kElements = std::size_t(kRows) * kDim;
 constexpr std::size_t kQkvElements = kElements * 3;
 constexpr std::size_t kHiddenElements = std::size_t(kRows) * kHidden;
 constexpr unsigned kMaxLayers = 32;
+#ifdef WHISPER_BENCH_XDNA2_SWITCH_STACK
+constexpr bool kSwitchStack = true;
+#else
+constexpr bool kSwitchStack = false;
+#endif
 constexpr std::size_t kPackedBytesPerLayer = std::size_t(32) << 20;
 
 std::vector<float> Read(const std::filesystem::path& dir, const char* name,
@@ -446,6 +451,17 @@ int main(int argc, char** argv) {
     };
 #endif
 
+    std::vector<float> repeat_out(kSwitchStack ? kElements : 0);
+    int stack_pass = 0;
+    unsigned stack_layer = 0;
+    const auto stage = [&](const char* name) {
+      if constexpr (kSwitchStack)
+        std::cerr << "stack_stage pass=" << stack_pass << " layer=" << stack_layer
+                  << " stage=" << name << '\n';
+    };
+    const auto same_bits = [](float a, float b) {
+      return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+    };
     const auto run_layer = [&](const Layer& layer, const float* input, auto run_attention) {
       Timing timing;
       if (gemm) (void)gemm->TakeBusyMs();
@@ -457,26 +473,41 @@ int main(int argc, char** argv) {
       };
       host::LayerNormRows(input, norm.data(), kRows, kDim, layer.ln1w.data(), layer.ln1b.data(), 1e-5f);
       mark(kNorm1);
+      stage("qkv");
       project(layer.qkv, norm.data(), qkvbuf.data());
       AddBias(qkvbuf.data(), layer.qkvb.data(), 3 * kDim);
       mark(kQkv);
+      stage("attention");
       run_attention(timing);
       mark(kAttention);
       const double qkv_busy = gemm ? gemm->TakeBusyMs() : 0;
       section = Clock::now();
+      stage("out");
       project(layer.out, attention.data(), state.data());
       mark(kOut);
       if (gemm) timing.out_projection_busy = gemm->TakeBusyMs();
+      if constexpr (kSwitchStack) {
+        if (stack_pass != 0) {
+          stage("out_repeat");
+          project(layer.out, attention.data(), repeat_out.data());
+          if (!std::equal(state.begin(), state.end(), repeat_out.begin(), same_bits))
+            throw std::runtime_error("same-input O repeat changed at layer " + std::to_string(stack_layer));
+          (void)gemm->TakeBusyMs();
+          stage("out_exact");
+        }
+      }
       section = Clock::now();
       AddResidual(state.data(), layer.outb.data(), input);
       mark(kResidual);
       host::LayerNormRows(state.data(), norm.data(), kRows, kDim, layer.ln2w.data(), layer.ln2b.data(), 1e-5f);
       mark(kNorm2);
+      stage("fc1");
       project(layer.up, norm.data(), hidden.data());
       mark(kFc1);
       host::ActivateRows(hidden.data(), kRows, kHidden, layer.upb.data(), host::Activation::kGeluErf);
       mark(kGelu);
       // The input skip has been consumed; result can now overwrite the prior layer's output.
+      stage("fc2");
       project(layer.down, hidden.data(), result.data());
       AddResidual(result.data(), layer.downb.data(), state.data());
       mark(kFc2);
@@ -514,6 +545,7 @@ int main(int argc, char** argv) {
       Timing total;
       const float* input = x.data();
       for (unsigned i = 0; i < layer_count; ++i) {
+        if constexpr (kSwitchStack) stack_layer = i;
         const auto& layer = layers[i];
         const auto t = run_layer(layer, input, run_attention);
         layer_pass[i] = t;
@@ -558,6 +590,29 @@ int main(int argc, char** argv) {
       total.wall = Millis(start);
       return total;
     };
+    if constexpr (kSwitchStack) {
+      if (!complete_encoder || !compare_device || !gemm)
+        throw std::runtime_error("switch stack requires a complete full-row BFP + Cascade fixture");
+      const auto traced_attention = [&](Timing& t) {
+        fused_attention(t);
+        std::cerr << "stack_attention pass=" << stack_pass << " layer=" << stack_layer
+                  << " pack_ms=" << t.fused_pack - t.sync_to << " sync_to_ms=" << t.sync_to
+                  << " start_wait_ms=" << t.fused_dispatch << " sync_from_ms=" << t.sync_from
+                  << " unpack_ms=" << t.fused_unpack - t.sync_from << '\n';
+      };
+      // Pass 0 preserves the fixture stack operator order. Subsequent passes
+      // insert a matched O replay, but only the original O drives the stack.
+      pass(traced_attention, "split_fp32_diagnostic", true);
+      const auto baseline = norm;
+      for (stack_pass = 1; stack_pass <= iterations; ++stack_pass) {
+        pass(traced_attention);
+        const bool exact = std::equal(norm.begin(), norm.end(), baseline.begin(), same_bits);
+        std::cout << "stack_check pass=" << stack_pass << " out_repeats=" << layer_count
+                  << " final_bitwise_equal=" << exact << '\n';
+        if (!exact) throw std::runtime_error("matched O replay changed the fixture stack output");
+      }
+      return 0;
+    }
     pass(cpu_attention, "cpu");
 #ifdef WHISPER_BENCH_FUSED
     fused.PoisonOutput();
