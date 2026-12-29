@@ -939,4 +939,12 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_block_w
   "$FOUR_LAYER_FIXTURE" 20 1 "$WARM_BUNDLE" 4 split
 ```
 
-去掉 `split` 執行共用路徑；探針先逐層比對 QKV、attention 與層輸出，不相同就拒絕報速度。目前證據不足以定位根因；重編 AIR 模組曾警告部分 shim DMA 描述符在沒有可證明完成的情況下重用，下一個對照是先在獨立映像確認輸入 DMA 完成，再量同一映像的切換，避免同時改算式和排程。原始紀錄位於本機 `cascade-warm/{clean-build,final-split-*,final-warm-*,final-legacy}.log`。
+去掉 `split` 執行共用路徑；探針先逐層比對 QKV、attention 與層輸出，不相同就拒絕報速度。原始紀錄位於本機 `cascade-warm/{clean-build,final-split-*,final-warm-*,final-legacy}.log`。
+
+#### Shim DMA 完成等待：消除編譯警告，未修復 warm switch
+
+`bench/cascade_dma_drain.py` 讓這版 AIR 排程的 96 個 shim DMA 任務全部產生完成訊號，依實體通道的啟動順序等待，再釋放描述符。原先只有 40 次明確等待。重新編譯後，關於未證明完成就重用描述符的警告從 32 條降為 0；attention 執行指令改變，雙向切換交易逐位元不變。重跑時把改寫後的 MLIR 存成新工作目錄的 `air_project/npu.air.mlir`，複製原本的 `attn_npu2.o` 到該目錄，再以該目錄作為上例的 `AIR_WORK`。
+
+四層 JFK、每輪 20 次，順序為分離 → 共用 → 共用 → 分離。分離版為 **61.58／61.68 ms P50、62.56／62.26 ms P95**，四層相對 L2 與原版相同至列印精度。共用版仍在第 0 層 attention 不一致，同一元素在兩輪分別是 `0.014526`、`0.005554`，分離版是 `0.007019`；差異仍在 QKV 產生之後。這組對照顯示缺少 shim 完成等待不是唯一原因；不能從消除這項警告推論其他硬體狀態已正確重設。
+
+不採用完成等待版或共用版作正式路徑。若繼續追查，先比較「同一 BFP 映像初次切入 cascade」與「已執行 BFP 再切入」，用同一份固定 QKV，分辨首次配置就有差異，還是前一個核心的執行狀態所致。紀錄：本機 `cascade-warm/drain-{build,split-*,warm-*}.log`。
