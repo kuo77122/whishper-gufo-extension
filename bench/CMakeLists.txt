@@ -41,7 +41,7 @@ target_compile_definitions(gufo_bfpgemm PRIVATE
   "GUFO_NPU_BUILD_DESIGNS=\"${GUFO_NPU_DESIGNS}\"")
 target_link_libraries(gufo_bfpgemm PUBLIC gufo_platform)
 
-foreach(bench IN ITEMS encoder_block attention joint_context decoder_step npu_encoder_attention encoder_cascade)
+foreach(bench IN ITEMS encoder_block attention joint_context decoder_step npu_encoder_attention encoder_cascade xdna2_attention_trace)
   add_executable(${bench} ${bench}.cpp)
   target_compile_options(${bench} PRIVATE -march=native -Wall -Wextra -Wpedantic)
   target_include_directories(${bench} PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src")
