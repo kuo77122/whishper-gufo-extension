@@ -917,3 +917,8 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_block" 
 ```
 
 `FOUR_LAYER_FIXTURE` 由 `prepare_encoder_fixture.py --layers 4` 產生。逐階段資料與 Gufo BFP 記錄在本機 `air-cascade/cascade-stack4-{1,2}{,.bfp}.log`。
+
+#### 待做：八欄共用上下文與 STEEL 對照
+
+1. **優先：Gufo BFP ↔ MLIR-AIR cascade 全八欄 warm switch。** 先用同一份四層 JFK fixture 比較分離與共用上下文。保持相同權重、兩套八欄核心、1,500-key 遮罩與排版；只改上下文及切換交易。量四層總 P50／P95、雙向切換、attention 派送到完成，以及回到 BFP 後第一個 O 投影。先核對 QKV、attention 與最終輸出相同。分離上下文基準為 **61.15–61.52 ms P50／61.77–62.16 ms P95**；這不是共用版已達成的數字。若四層時間確實下降，再做同機 HTTP P50／P95 與 FLEURS WER／CER 對照。單層 L2 不作轉錄驗收門檻。
+2. **候選：[STEEL（arXiv:2607.09385）§IV–V](https://arxiv.org/html/2607.09385v1#S4)。** 現有 cascade 讓每個 tile 針對一段 K/V 完成整條 attention，再合併局部結果。STEEL 把 QK、線上 softmax、PV 分給不同 AIE 核心，重疊執行；可借其 K/V 廣播、MemTile DMA 排版及各段等待量測。代價是中間權重需跨核心搬運，且多個消費者共用廣播時，最慢的一段可能阻塞其他段。論文的 causal mask 排程收益不能套用到 Whisper encoder；省電與對較舊基準的倍率也不是對我們現有 cascade 的延遲預測。先不移植整套 STEEL；若共用上下文後 attention 本身仍是瓶頸，再以同一份 1,500-key 非因果 QKV，比較三段流水線和現有 cascade 的 P50／P95、各段等待及 MemTile 流量。
