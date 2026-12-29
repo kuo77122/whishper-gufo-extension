@@ -79,7 +79,7 @@ enum class EncoderAttention { kAmd, kCpu, kNative, kCascade };
 class NpuStages {
  public:
   NpuStages(Weights& weights, const fs::path& designs, bool cpu_attention, bool cpu_decoder, bool hip_decoder,
-            EncoderAttention mode)
+            EncoderAttention mode, const fs::path& short_designs)
       : device(gufo::npu::Device::Open()),
         amd_plan(mode == EncoderAttention::kAmd
                      ? std::optional<whisper_bench::FusedAttentionPlan>(
@@ -88,8 +88,13 @@ class NpuStages {
         amd(amd_plan ? std::make_unique<whisper_bench::FusedAttention>(*amd_plan) : nullptr),
         native(mode == EncoderAttention::kNative ? std::make_unique<NpuEncoderAttention>(device, designs) : nullptr),
         cascade(mode == EncoderAttention::kCascade ? std::make_unique<CascadeEncoderAttention>(device, designs) : nullptr),
-        encoder(device, weights, [this](const float* qkv, float* out) {
-          if (cascade) {
+        short_cascade(short_designs.empty() ? nullptr
+                                             : std::make_unique<ShortCascadeEncoderAttention>(device, short_designs)),
+        encoder(device, weights, [this](const float* qkv, float* out, int rows) {
+          if (rows == Encoder::kShortFrames / 2) {
+            if (!short_cascade) throw std::logic_error("short Whisper window requires its cascade design");
+            short_cascade->Run(qkv, out);
+          } else if (cascade) {
             cascade->Run(qkv, out);
           } else if (native) {
             native->Run(qkv, out);
@@ -111,6 +116,7 @@ class NpuStages {
   std::unique_ptr<whisper_bench::FusedAttention> amd;
   std::unique_ptr<NpuEncoderAttention> native;
   std::unique_ptr<CascadeEncoderAttention> cascade;
+  std::unique_ptr<ShortCascadeEncoderAttention> short_cascade;
   Encoder encoder;
   Decoder decoder;
 };
@@ -118,7 +124,7 @@ class NpuStages {
 class Runner final : public ext::AsrRunner {
  public:
   Runner(const fs::path& root, const fs::path& npu, bool timestamps, bool cpu_attention,
-         bool cpu_decoder, bool hip_decoder, bool pure_hip, EncoderAttention attention)
+         bool cpu_decoder, bool hip_decoder, bool pure_hip, EncoderAttention attention, const fs::path& short_designs)
       : timestamps_(timestamps), weights_(root / "model.safetensors"),
         tokenizer_(root / "vocab.json", root / "merges.txt"),
         policy_(tokenizer_, root / "generation_config.json") {
@@ -130,7 +136,7 @@ class Runner final : public ext::AsrRunner {
 #else
     if (pure_hip) throw std::invalid_argument("Whisper HIP inference requires a HIP-enabled Gufo build");
 #endif
-    npu_ = std::make_unique<NpuStages>(weights_, npu, cpu_attention, cpu_decoder, hip_decoder, attention);
+    npu_ = std::make_unique<NpuStages>(weights_, npu, cpu_attention, cpu_decoder, hip_decoder, attention, short_designs);
   }
 
   std::string ModelId() const override { return kModel; }
@@ -197,7 +203,10 @@ class Runner final : public ext::AsrRunner {
       result->timings.feature_extraction_ms = Ms(phase);
       result->mel_frames = mel.frames;
       result->language = request.language.value_or("");
-      std::vector<float> window(std::size_t(Encoder::kFrames) * Encoder::kMelBins);
+      // Do not change long-audio window boundaries or decode the tail with a second model shape.
+      const bool short_window = npu_ && npu_->short_cascade && mel.frames <= Encoder::kShortFrames;
+      const auto frames = short_window ? Encoder::kShortFrames : Encoder::kFrames;
+      std::vector<float> window(std::size_t(frames) * Encoder::kMelBins);
       // Long recordings need model timestamp tokens to place the next
       // window even when the caller only asked for the transcript.
       const bool timed_decode = timestamps_ || mel.frames > Encoder::kFrames;
@@ -209,7 +218,7 @@ class Runner final : public ext::AsrRunner {
       };
       for (std::size_t offset = 0; offset < mel.frames;) {
         if (cancelled()) return fail("Whisper transcription cancelled");
-        const auto rows = std::min(mel.frames - offset, std::size_t(Encoder::kFrames));
+        const auto rows = std::min(mel.frames - offset, std::size_t(frames));
         const auto values = rows * Encoder::kMelBins;
         std::copy_n(mel.values.data() + offset * Encoder::kMelBins, values, window.data());
         std::fill(window.begin() + values, window.end(), 0.0f);
@@ -257,11 +266,11 @@ class Runner final : public ext::AsrRunner {
         result->incomplete |= !decoded.ended && (advance == rows || !more);
         offset += advance;
         ++result->chunks;
-        result->audio_tokens += Encoder::kRows;
+        result->audio_tokens += frames / 2;
         if (request.on_text && !request.on_text(result->text)) return fail("Whisper transcription cancelled");
       }
       if (!result->segments.empty()) result->segment_timestamp_source = ext::TranscriptionTimestampSource::kNative;
-      if (result->chunks) result->inference_provenance = Provenance();
+      if (result->chunks) result->inference_provenance = Provenance(short_window);
       result->decoded = result->text;
       result->timings.total_ms = Ms(start);
       return true;
@@ -274,7 +283,7 @@ class Runner final : public ext::AsrRunner {
   }
 
  private:
-  ext::TranscriptionInferenceProvenance Provenance() const {
+  ext::TranscriptionInferenceProvenance Provenance(bool short_window) const {
 #ifdef ENGINE_ENABLE_HIP
     if (hip_) {
       const auto& name = hip_->DeviceName();
@@ -288,6 +297,7 @@ class Runner final : public ext::AsrRunner {
     return {.source = "whisper_turbo",
             .audio_encoder = {npu_->amd ? "gufo-bfpgemm+xrt-attention"
                               : npu_->native ? "gufo-bfpgemm+native-aie-attention"
+                              : short_window ? "gufo-bfpgemm+cascade-attention-750"
                               : npu_->cascade ? "gufo-bfpgemm+cascade-attention" : "gufo-bfpgemm+cpu-attention",
                               npu_->amd || npu_->native || npu_->cascade ? "npu" : "npu+cpu", device, true, false},
             .text_decoder = {decoder.UsesHip() ? "gufo-bfpgemm-prefill+hip-w8a32-decode"
@@ -336,6 +346,17 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
       else if (*encoder_option != "amd")
         throw std::invalid_argument("--whisper-encoder-attention must be amd, cpu, native or cascade");
     }
+    const auto* short_option =
+        ext::FindOption<std::string>(options.provider_options, "--whisper-cascade-short-designs");
+    fs::path short_designs;
+    if (short_option) {
+      if (attention != EncoderAttention::kCascade || !cpu_decoder || pure_hip || hip_decoder)
+        throw std::invalid_argument("--whisper-cascade-short-designs requires cascade attention and --whisper-cpu-decoder");
+      short_designs = *short_option;
+      for (const auto* asset : {ShortCascadeEncoderAttention::Image, ShortCascadeEncoderAttention::Schedule})
+        if (short_designs.empty() || !fs::is_regular_file(short_designs / asset))
+          throw std::runtime_error("missing short-window NPU asset " + (short_designs / asset).string());
+    }
     if (pure_hip && (hip_decoder || cpu_attention || override_dir))
       throw std::invalid_argument("--whisper-hip cannot be combined with the Whisper NPU or CPU options");
     if (hip_decoder && cpu_attention)
@@ -375,7 +396,7 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
     }
     const auto* timestamps = ext::FindOption<bool>(options.provider_options, "--whisper-timestamps");
     return std::make_unique<Runner>(root, dir, timestamps && *timestamps, cpu_attention, cpu_decoder,
-                                    hip_decoder, pure_hip, attention);
+                                    hip_decoder, pure_hip, attention, short_designs);
   } catch (const std::exception& e) {
     if (error) *error = e.what();
     return nullptr;

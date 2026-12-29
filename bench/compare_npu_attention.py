@@ -24,7 +24,8 @@ def request(url, mode, audio):
     body, elapsed = response.rsplit(b"\n", 1)
     item = json.loads(body)
     proof = item["inference_provenance"]
-    for stage, backend in (("audio_encoder", BACKENDS[mode]),
+    encoder = "gufo-bfpgemm+cascade-attention-750" if mode == "cascade-750" else BACKENDS[mode]
+    for stage, backend in (("audio_encoder", encoder),
                            ("text_decoder", "gufo-bfpgemm-prefill+cpu-vnni-decode")):
         data = proof[stage]
         if data["backend"] != backend or not data["execution_verified"] or data["cpu_fallback"]:

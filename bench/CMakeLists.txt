@@ -48,6 +48,12 @@ foreach(bench IN ITEMS encoder_block attention joint_context decoder_step npu_en
   target_link_libraries(${bench} PRIVATE gufo_bfpgemm)
 endforeach()
 
+add_executable(encoder_block_short encoder_block.cpp)
+target_compile_definitions(encoder_block_short PRIVATE WHISPER_BENCH_SHORT_WINDOW)
+target_compile_options(encoder_block_short PRIVATE -march=native -Wall -Wextra -Wpedantic)
+target_include_directories(encoder_block_short PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src")
+target_link_libraries(encoder_block_short PRIVATE gufo_bfpgemm)
+
 option(WHISPER_BENCH_ENCODER_CONTEXT "Build the shared encoder context experiment" OFF)
 if(WHISPER_BENCH_ENCODER_CONTEXT)
   # Patch a build-local copy; the Gufo checkout and production extension stay untouched.

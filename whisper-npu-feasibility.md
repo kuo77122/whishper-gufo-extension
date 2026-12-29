@@ -1007,3 +1007,19 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_block_w
 | Cascade 後第二次 | 0.006／0.027、0.007／0.018 | 0.475／0.501、0.475／0.487 |
 
 多出的約 **2.42 ms** 已定位到主機 `Wait()` 區間，不在 `Start()` 提交、打包或解包。這不能區分韌體排程與硬體重新啟用，不把這段全算成切換成本。用 `encoder_block_warm FIXTURE 24 1 WARM_BUNDLE 1 projection` 重跑；此模式不提交任何切換交易。紀錄：本機 `cascade-warm/o-projection-{1,2}.{out,err}`。
+
+#### 15 秒 cascade 探針：750 有效列、768 實體列
+
+用 `build_encoder_cascade.py --valid-keys 750` 建全八欄映像，沿用和全窗相同的 `rebase` 核心。短版使用 750 列 BFP 投影及 750 列 decoder cross-K/V；音訊前端仍補到固定的 1,500 個 mel frames。`cascade.rows` 讓短窗載入前先檢查緩衝區 ABI；真機確認多放一個 padding key、漏掉最後一個有效 key 都會被拒。
+
+用 `prepare_short_encoder_fixture.py` 產生等長 FP32 參考，JFK 四層各兩輪、20 次。全窗 P50／P95 為 **69.63–70.20／70.94–71.98 ms**，短窗為 **42.84–42.89／44.42–45.78 ms**，P50 約 **1.63×**。短窗第 4 層相對同窗 FP32 的 L2 為 **1.650%**；兩種 FP32 視窗本身的共同前綴差 **4.159%**，不能把縮窗當成等價改寫。
+
+正式預設不變。實驗選項 `--whisper-cascade-short-designs` 要和 `--whisper-encoder-attention cascade --whisper-cpu-decoder` 一起使用；只在整段錄音的 log-mel 不超過 1,500 frames 時用短窗，較長錄音從頭到尾沿用原窗與原時間戳策略。用 15.00／15.01 秒真機 HTTP 驗證兩邊選到預期映像。固定版與短窗版同時開兩個服務一度超過 NPU context 容量，因此分別啟動，不能把下表稱為逐請求配對。
+
+| JFK 11 秒，每組去掉暖機後各 5 次 | 全窗 ASR P50／P95 | 短窗 ASR P50／P95 | 全窗 → 短窗的 LLM TTFT／生成速率（中位數） |
+| --- | ---: | ---: | --- |
+| 單跑 | 604.19／608.08 ms | 433.35／436.64 ms | — |
+| Vulkan Qwen3-4B prefill 共跑 | 805.30／809.46 ms | 497.42／502.08 ms | 522.10 → 524.59 ms；70.50 → 72.80 token/s |
+| Vulkan Qwen3-4B decode 共跑 | 944.01／948.81 ms | 665.97／671.25 ms | 486.54 → 486.41 ms；67.02 → 69.40 token/s |
+
+JFK、30 秒與 41.86 秒測例的文字及時間戳皆與全窗相同，後兩檔使用原窗。基準使用 `compare_cascade_windows.py`，依服務提供 `--fixed` 或 `--short`；加 `--llm` 會另跑有重疊證據的 prefill／decode 與 LLM 獨跑對照。原始記錄：本機 `short-window/{stack-*,http-*,coload-*}`。

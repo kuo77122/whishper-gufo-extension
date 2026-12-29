@@ -14,18 +14,19 @@ class Encoder {
   static constexpr int kWidth = 1280;
   static constexpr int kFrames = 3000;
   static constexpr int kRows = 1500;
+  static constexpr int kShortFrames = 1500;
   static constexpr int kMelBins = 128;
-  // Required XDNA attention dispatch. Input has [1500, Q|K|V] and output
-  // [1500,1280] FP32. The caller owns the compiled attention design.
-  using Attention = std::function<void(const float*, float*)>;
+  // Required attention dispatch. Input and output have the supplied row count.
+  // The caller owns the compiled attention design for each accepted shape.
+  using Attention = std::function<void(const float*, float*, int)>;
 
   Encoder(gufo::npu::Device& device, Weights& weights, Attention attention);
   ~Encoder();
   Encoder(const Encoder&) = delete;
   Encoder& operator=(const Encoder&) = delete;
 
-  // A post-STFT window, padded to [3000,128]. The returned [1500,1280]
-  // normalized state remains valid until the following Encode call.
+  // A post-STFT window padded to kFrames or kShortFrames. The normalized
+  // [frames/2,1280] state remains valid until the following Encode call.
   std::span<const float> Encode(std::span<const float> window);
 
  private:

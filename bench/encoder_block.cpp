@@ -29,7 +29,14 @@
 namespace {
 namespace host = gufo::npu::host;
 using Clock = std::chrono::steady_clock;
-constexpr int kRows = 1500, kDim = 1280, kHidden = 5120, kHeads = 20;
+#ifdef WHISPER_BENCH_SHORT_WINDOW
+constexpr int kRows = 750;
+using Cascade = whisper_turbo::ShortCascadeEncoderAttention;
+#else
+constexpr int kRows = 1500;
+using Cascade = whisper_turbo::CascadeEncoderAttention;
+#endif
+constexpr int kDim = 1280, kHidden = 5120, kHeads = 20;
 constexpr std::size_t kElements = std::size_t(kRows) * kDim;
 constexpr std::size_t kQkvElements = kElements * 3;
 constexpr std::size_t kHiddenElements = std::size_t(kRows) * kHidden;
@@ -323,7 +330,7 @@ int main(int argc, char** argv) {
 #ifdef WHISPER_BENCH_WARM_CASCADE
     std::optional<gufo::npu::Program> native_program;
 #endif
-    std::optional<whisper_turbo::CascadeEncoderAttention> cascade;
+    std::optional<Cascade> cascade;
 #ifdef WHISPER_BENCH_WARM_CASCADE
     if (native_replay) {
       native_program.emplace(gufo::npu::Program::Load(

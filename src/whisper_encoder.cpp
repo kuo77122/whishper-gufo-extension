@@ -21,8 +21,8 @@ constexpr std::size_t kElements = std::size_t(kRows) * kWidth;
 struct Norm {
   Norm(Weights& w, const std::string& name)
       : scale(w.Read(name + ".weight", {kWidth})), bias(w.Read(name + ".bias", {kWidth})) {}
-  void Run(const float* input, float* output) const {
-    host::LayerNormRows(input, output, kRows, kWidth, scale.data(), bias.data(), 1e-5f);
+  void Run(const float* input, float* output, int rows) const {
+    host::LayerNormRows(input, output, rows, kWidth, scale.data(), bias.data(), 1e-5f);
   }
   std::vector<float> scale, bias;
 };
@@ -100,9 +100,9 @@ struct Layer {
   std::vector<float> qkv_bias, out_bias, up_bias, down_bias;
 };
 
-void AddRows(float* output, const float* residual, std::span<const float> bias) {
+void AddRows(float* output, const float* residual, std::span<const float> bias, int rows) {
   const auto width = bias.size();
-  host::ParallelFor(kRows, 32, [&](std::size_t first, std::size_t last) {
+  host::ParallelFor(rows, 32, [&](std::size_t first, std::size_t last) {
     for (auto r = first; r < last; ++r) {
       auto* row = output + r * width;
       const auto* skip = residual ? residual + r * width : nullptr;
@@ -147,28 +147,30 @@ Encoder::Encoder(gufo::npu::Device& device, Weights& weights, Attention attentio
 Encoder::~Encoder() = default;
 
 std::span<const float> Encoder::Encode(std::span<const float> window) {
-  if (window.size() != std::size_t(kFrames) * kMel)
-    throw std::invalid_argument("Whisper encoder needs one [3000,128] log-mel window");
+  if (window.size() != std::size_t(kFrames) * kMel && window.size() != std::size_t(kShortFrames) * kMel)
+    throw std::invalid_argument("Whisper encoder needs a 3000- or 1500-frame log-mel window");
+  const int frames = static_cast<int>(window.size() / kMel);
+  const int rows = frames / 2;
   auto& e = *impl_;
-  e.conv1.Run(e.gemm, window.data(), kFrames, kMel, 1, e.columns.data(), e.conv.data());
-  e.conv2.Run(e.gemm, e.conv.data(), kFrames, kWidth, 2, e.columns.data(), e.x.data());
-  host::ParallelFor(kRows, 32, [&](std::size_t first, std::size_t last) {
+  e.conv1.Run(e.gemm, window.data(), frames, kMel, 1, e.columns.data(), e.conv.data());
+  e.conv2.Run(e.gemm, e.conv.data(), frames, kWidth, 2, e.columns.data(), e.x.data());
+  host::ParallelFor(rows, 32, [&](std::size_t first, std::size_t last) {
     for (auto i = first * kWidth; i < last * kWidth; ++i) e.x[i] += e.positions[i];
   });
   for (const auto& layer : e.layers) {
-    layer.norm1.Run(e.x.data(), e.norm.data());
-    e.gemm.Run(layer.qkv, e.norm.data(), kRows, e.columns.data());
-    AddRows(e.columns.data(), nullptr, layer.qkv_bias);
-    e.attend(e.columns.data(), e.norm.data());
-    e.gemm.Run(layer.out, e.norm.data(), kRows, e.state.data());
-    AddRows(e.state.data(), e.x.data(), layer.out_bias);
-    layer.norm2.Run(e.state.data(), e.norm.data());
-    e.gemm.Run(layer.up, e.norm.data(), kRows, e.hidden.data());
-    host::ActivateRows(e.hidden.data(), kRows, kHidden, layer.up_bias.data(), host::Activation::kGeluErf);
-    e.gemm.Run(layer.down, e.hidden.data(), kRows, e.x.data());
-    AddRows(e.x.data(), e.state.data(), layer.down_bias);
+    layer.norm1.Run(e.x.data(), e.norm.data(), rows);
+    e.gemm.Run(layer.qkv, e.norm.data(), rows, e.columns.data());
+    AddRows(e.columns.data(), nullptr, layer.qkv_bias, rows);
+    e.attend(e.columns.data(), e.norm.data(), rows);
+    e.gemm.Run(layer.out, e.norm.data(), rows, e.state.data());
+    AddRows(e.state.data(), e.x.data(), layer.out_bias, rows);
+    layer.norm2.Run(e.state.data(), e.norm.data(), rows);
+    e.gemm.Run(layer.up, e.norm.data(), rows, e.hidden.data());
+    host::ActivateRows(e.hidden.data(), rows, kHidden, layer.up_bias.data(), host::Activation::kGeluErf);
+    e.gemm.Run(layer.down, e.hidden.data(), rows, e.x.data());
+    AddRows(e.x.data(), e.state.data(), layer.down_bias, rows);
   }
-  e.final_norm.Run(e.x.data(), e.norm.data());
-  return e.norm;
+  e.final_norm.Run(e.x.data(), e.norm.data(), rows);
+  return {e.norm.data(), std::size_t(rows) * kWidth};
 }
 }  // namespace whisper_turbo

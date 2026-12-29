@@ -7,38 +7,59 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace whisper_turbo {
 
-// MLIR-AIR seq-first ABI: BF16 [1536,1280] per operand; keys 1500..1535
-// must be masked by the compiled image. The model sees only the first 1500 rows.
-class CascadeEncoderAttention {
+// MLIR-AIR seq-first ABI: four BF16 [PhysicalRows,1280] operands.
+// Only the first Rows queries are returned; the image must mask the remaining keys.
+template <int Rows, int PhysicalRows>
+class CascadeAttention {
+  static_assert((Rows == 1500 && PhysicalRows == 1536) ||
+                (Rows == 750 && PhysicalRows == 768));
  public:
   static constexpr char Image[] = "cascade.xclbin";
   static constexpr char Schedule[] = "cascade.insts";
+  static constexpr char RowManifest[] = "cascade.rows";
 
-  CascadeEncoderAttention(gufo::npu::Device& device, const std::filesystem::path& designs)
-      : CascadeEncoderAttention(gufo::npu::Program::Load(device, designs / Image), nullptr, designs) {}
+  CascadeAttention(gufo::npu::Device& device, const std::filesystem::path& designs)
+      : CascadeAttention(LoadProgram(device, designs), nullptr, designs) {}
   // The caller holds the program and selects the cascade configuration
   // before constructing or using this adapter.
-  CascadeEncoderAttention(gufo::npu::Program& program, const std::filesystem::path& designs)
-      : CascadeEncoderAttention(std::nullopt, &program, designs) {}
-  CascadeEncoderAttention(CascadeEncoderAttention&&) = delete;
-  CascadeEncoderAttention& operator=(CascadeEncoderAttention&&) = delete;
+  CascadeAttention(gufo::npu::Program& program, const std::filesystem::path& designs)
+      requires (Rows == 1500)
+      : CascadeAttention(std::nullopt, &program, designs) {}
+  CascadeAttention(CascadeAttention&&) = delete;
+  CascadeAttention& operator=(CascadeAttention&&) = delete;
 
  private:
-  CascadeEncoderAttention(std::optional<gufo::npu::Program> own, gufo::npu::Program* shared,
-                          const std::filesystem::path& designs)
+  static gufo::npu::Program LoadProgram(gufo::npu::Device& device,
+                                        const std::filesystem::path& designs) {
+    if constexpr (Rows == 750) {
+      // The wider image can issue DMA beyond these shorter buffers. Check the
+      // on-disk ABI marker before loading the program or dispatching a probe.
+      const auto manifest = designs / RowManifest;
+      std::ifstream input(manifest);
+      std::string rows;
+      if (!std::getline(input, rows) || rows != "750" ||
+          input.peek() != std::ifstream::traits_type::eof())
+        throw std::runtime_error("short cascade attention requires 750-row design: " + manifest.string());
+    }
+    return gufo::npu::Program::Load(device, designs / Image);
+  }
+
+  CascadeAttention(std::optional<gufo::npu::Program> own, gufo::npu::Program* shared,
+                   const std::filesystem::path& designs)
       : own_(std::move(own)), program_(own_ ? *own_ : *shared),
         instructions_(program_.LoadInstructions(designs / Schedule)),
         q_(program_.Allocate(Bytes, 3)), k_(program_.Allocate(Bytes, 4)),
         v_(program_.Allocate(Bytes, 5)), out_(program_.Allocate(Bytes, 6)) {
-    // A 1536-key benchmark image has the same ABI. Reject it before loading
-    // weights: with uniform scores a nonzero padded V must not contribute.
-    for (auto* buffer : {&q_, &k_, &v_})
+    // With uniform scores, nonzero padded V must contribute nothing.
+    for (gufo::npu::Buffer* buffer : {&q_, &k_, &v_})
       std::ranges::fill(buffer->as<std::uint16_t>(), 0);
     auto pad = v_.as<std::uint16_t>().subspan(Elements);
     std::ranges::fill(pad, Bf16(32.0f));
@@ -47,8 +68,22 @@ class CascadeEncoderAttention {
     Dispatch();
     if (!std::ranges::all_of(out_.as<std::uint16_t>().first(Elements),
                              [](auto bits) { return (bits & 0x7fffu) == 0; }))
-      throw std::runtime_error("cascade attention design must mask keys at index 1500 and above");
+      throw std::runtime_error("cascade attention design must mask keys at index " +
+                               std::to_string(Rows) + " and above");
     std::ranges::fill(pad, 0);
+    if constexpr (Rows == 750) {
+      // Catch a mask that also drops the last real key. BF16 represents 768
+      // exactly; uniform attention should output 768/750 in every lane.
+      auto last = v_.as<std::uint16_t>().subspan(Elements - Width, Width);
+      std::ranges::fill(last, Bf16(768.0f));
+      Dispatch();
+      if (!std::ranges::all_of(out_.as<std::uint16_t>().first(Elements), [](auto bits) {
+            const auto value = std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16);
+            return value >= 1.0f && value <= 1.05f;
+          }))
+        throw std::runtime_error("short cascade attention design must include key 749");
+      std::ranges::fill(last, 0);
+    }
   }
 
  public:
@@ -98,9 +133,9 @@ class CascadeEncoderAttention {
     return {pack, sync_to, dispatch, sync_from, mark()};
   }
 
-  static constexpr int Rows = 1500, Width = 1280;
+  static constexpr int Width = 1280;
   static constexpr auto Elements = std::size_t{Rows} * Width;
-  static constexpr auto Bytes = std::size_t{1536} * Width * sizeof(std::uint16_t);
+  static constexpr auto Bytes = std::size_t{PhysicalRows} * Width * sizeof(std::uint16_t);
 
   void Send() {
     q_.ToDevice();
@@ -126,5 +161,8 @@ class CascadeEncoderAttention {
   gufo::npu::Instructions instructions_;
   gufo::npu::Buffer q_, k_, v_, out_;
 };
+
+using CascadeEncoderAttention = CascadeAttention<1500, 1536>;
+using ShortCascadeEncoderAttention = CascadeAttention<750, 768>;
 
 }  // namespace whisper_turbo

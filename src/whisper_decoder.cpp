@@ -170,6 +170,7 @@ struct Decoder::Impl {
   std::array<float, 3 * kWidth> qkv;
   std::array<float, kHidden> hidden;
   int position = kPositions;  // Prepare must complete before the first token.
+  int cross_rows = 0;
 };
 
 Decoder::Decoder(gufo::npu::Device& device, Weights& weights,
@@ -201,16 +202,18 @@ void Decoder::Prepare(std::span<const float> encoder) {
 #ifdef ENGINE_ENABLE_HIP
   if (hip_) return hip_->Prepare(encoder);
 #endif
-  if (encoder.size() != std::size_t(kRows) * kWidth)
-    throw std::invalid_argument("Whisper decoder requires normalized [1500,1280] encoder output");
   auto& d = *impl_;
+  if (encoder.size() != std::size_t(kRows) * kWidth &&
+      (d.attention || encoder.size() != std::size_t(Encoder::kShortFrames / 2) * kWidth))
+    throw std::invalid_argument("Whisper decoder received encoder rows incompatible with its attention backend");
+  const int rows = static_cast<int>(encoder.size() / kWidth);
   d.position = kPositions;
   for (int index = 0; index < kLayers; ++index) {
     const auto& layer = d.layers[index];
     const auto* bias = layer.cross_v_bias.data();
     float* cross = d.attention ? d.cross_scratch.get() : d.cross_host[index].get();
-    d.bfp.Run(layer.cross_kv, encoder.data(), kRows, cross);
-    host::ParallelFor(kRows, 32, [&](std::size_t first, std::size_t last) {
+    d.bfp.Run(layer.cross_kv, encoder.data(), rows, cross);
+    host::ParallelFor(rows, 32, [&](std::size_t first, std::size_t last) {
       for (auto row = first; row < last; ++row) {
         auto* v = cross + row * kKvWidth + kWidth;
         for (int i = 0; i < kWidth; ++i) v[i] += bias[i];
@@ -218,6 +221,7 @@ void Decoder::Prepare(std::span<const float> encoder) {
     });
     if (d.attention) d.attention->SetCrossCache(index, {cross, kCrossElements});
   }
+  d.cross_rows = rows;
   d.position = 0;
 }
 
@@ -252,7 +256,7 @@ std::span<const float> Decoder::Step(std::uint32_t token) {
     if (d.attention)
       d.attention->Cross(index, d.temp.data(), d.value.data());
     else
-      whisper_bench::CpuDecoderAttention(d.temp.data(), d.cross_host[index].get(), kRows, d.value.data());
+      whisper_bench::CpuDecoderAttention(d.temp.data(), d.cross_host[index].get(), d.cross_rows, d.value.data());
     l.cross_out.AddResidual(d.q8, d.value.data(), d.temp.data(), d.x.data());
     l.ffn_norm.Run(d.x.data(), d.n.data());
     d.q8.Run(l.up.id, d.n.data(), 1, d.hidden.data());
