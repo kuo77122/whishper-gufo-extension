@@ -922,3 +922,21 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_block" 
 
 1. **優先：Gufo BFP ↔ MLIR-AIR cascade 全八欄 warm switch。** 先用同一份四層 JFK fixture 比較分離與共用上下文。保持相同權重、兩套八欄核心、1,500-key 遮罩與排版；只改上下文及切換交易。量四層總 P50／P95、雙向切換、attention 派送到完成，以及回到 BFP 後第一個 O 投影。先核對 QKV、attention 與最終輸出相同。分離上下文基準為 **61.15–61.52 ms P50／61.77–62.16 ms P95**；這不是共用版已達成的數字。若四層時間確實下降，再做同機 HTTP P50／P95 與 FLEURS WER／CER 對照。單層 L2 不作轉錄驗收門檻。
 2. **候選：[STEEL（arXiv:2607.09385）§IV–V](https://arxiv.org/html/2607.09385v1#S4)。** 現有 cascade 讓每個 tile 針對一段 K/V 完成整條 attention，再合併局部結果。STEEL 把 QK、線上 softmax、PV 分給不同 AIE 核心，重疊執行；可借其 K/V 廣播、MemTile DMA 排版及各段等待量測。代價是中間權重需跨核心搬運，且多個消費者共用廣播時，最慢的一段可能阻塞其他段。論文的 causal mask 排程收益不能套用到 Whisper encoder；省電與對較舊基準的倍率也不是對我們現有 cascade 的延遲預測。先不移植整套 STEEL；若共用上下文後 attention 本身仍是瓶頸，再以同一份 1,500-key 非因果 QKV，比較三段流水線和現有 cascade 的 P50／P95、各段等待及 MemTile 流量。
+
+#### 八欄 cascade warm switch：切換完成，輸出比對未過
+
+使用相同的 Gufo BFP 投影、cascade 核心與 1,500-key 遮罩。從同一次 AIR 建置保留的 `npu.air.mlir` 重新產生映像、配置交易及指令；重編出的 cascade 指令與獨立建置逐位元相同。FastFlowLM v1.0.16 的 launchlib 只用於建置交易；在建置用副本中辨識 AIE2P `Accumulator_Control`（`0x36060`，cascade 收發選擇）的編譯器寫入。沒有改用 FastFlowLM runtime。
+
+分離上下文控制組，四層各暖機後量兩輪各 20 次，P50 為 **61.33／61.40 ms**，P95 為 **62.22／61.99 ms**。共用上下文完成雙向切換、通過帶非零 padding 的遮罩檢查，且第一層 QKV 逐值相同；**attention 卻在第 0 層出現差異**，兩次重啟的首次差異位置也不同。另試 cold、清除 core data memory 及 launchlib DMA flush；都沒通過輸出比對。舊自製 attention 的 warm switch 對照仍逐值相同。共用 cascade 尚無有效效能數字，不接進正式轉錄。
+
+重跑時先以原本的 rebase 核心建 `build_encoder_cascade.py ... --valid-keys 1500 --work-dir "$AIR_WORK"`；`AIR_WORK` 須是新目錄。再執行：
+
+```sh
+sh bench/build_encoder_warm.sh "$GUFO_SOURCE_DIR" "$FLM_SOURCE_DIR" \
+  "$IRON_VENV" "$XCLBINUTIL" "$WARM_BUNDLE" "$AIR_WORK" "$AIR_VENV"
+cmake --build "$BENCH_BUILD" --target encoder_block_warm
+sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_block_warm" \
+  "$FOUR_LAYER_FIXTURE" 20 1 "$WARM_BUNDLE" 4 split
+```
+
+去掉 `split` 執行共用路徑；探針先逐層比對 QKV、attention 與層輸出，不相同就拒絕報速度。目前證據不足以定位根因；重編 AIR 模組曾警告部分 shim DMA 描述符在沒有可證明完成的情況下重用，下一個對照是先在獨立映像確認輸入 DMA 完成，再量同一映像的切換，避免同時改算式和排程。原始紀錄位於本機 `cascade-warm/{clean-build,final-split-*,final-warm-*,final-legacy}.log`。

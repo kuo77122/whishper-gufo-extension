@@ -26,7 +26,8 @@ def main():
     def configure_main(folder):
         original = Path(find_configure(folder))
         text = original.read_text()
-        normalized = re.sub(r"(aie\.device\(npu2\)) @whisper_encoder_attention", r"\1 @main", text, count=1)
+        normalized = re.sub(r"(aie\.device\(npu2\)) @(whisper_encoder_attention|attn_seg)\b",
+                            r"\1 @main", text, count=1)
         if text == normalized:
             return str(original)
         path = output / "attention_configure_main.mlir"

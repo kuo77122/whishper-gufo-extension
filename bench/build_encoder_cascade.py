@@ -2,6 +2,7 @@
 """Build MLIR-AIR's upstream seq-first NPU2 attention as a Gufo-loadable xclbin."""
 
 import argparse
+from contextlib import nullcontext
 import importlib.util
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ def main():
     parser.add_argument("--kernel-source", type=Path, help="substitute the AIE C++ kernel for an ablation")
     parser.add_argument("--graph-source", type=Path, help="substitute the AIR graph for an ablation")
     parser.add_argument("--stack-size", type=int, choices=(2048, 4096), default=2048)
+    parser.add_argument("--work-dir", type=Path, help="retain compiler intermediates in a new directory")
     args = parser.parse_args()
 
     src = args.mlir_air_source.resolve() / "programming_examples/flash_attention/kernel_fusion_based"
@@ -34,7 +36,11 @@ def main():
     design = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(design)
 
-    with tempfile.TemporaryDirectory(prefix="whisper-air-") as tmp:
+    if args.work_dir:
+        args.work_dir = args.work_dir.resolve()
+        args.work_dir.mkdir()
+    work = nullcontext(args.work_dir) if args.work_dir else tempfile.TemporaryDirectory(prefix="whisper-air-")
+    with work as tmp:
         cwd = Path.cwd()
         os.chdir(tmp)
         try:

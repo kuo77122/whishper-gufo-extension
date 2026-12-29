@@ -58,7 +58,7 @@ constexpr std::array<const char*, kPhaseCount> kNames = {
 struct Timing {
   double wall = 0, busy = 0, fused_dispatch = 0, fused_pack = 0, fused_unpack = 0;
   std::array<double, kPhaseCount> phase{};
-  double sync_to = 0, sync_from = 0;
+  double sync_to = 0, sync_from = 0, to_attn = 0, to_mm = 0;
   double out_projection_busy = 0;
 };
 
@@ -157,6 +157,10 @@ void Report(const char* mode, const Samples& data) {
       report(source, "sync_from_device", [](const Timing& t) { return t.sync_from; });
       report(source, "unpack", [](const Timing& t) { return t.fused_unpack - t.sync_from; });
     }
+    if (source.front().to_attn > 0) {
+      report(source, "switch_to_attention", [](const Timing& t) { return t.to_attn; });
+      report(source, "switch_to_bfp", [](const Timing& t) { return t.to_mm; });
+    }
     std::cout << '\n';
   };
   phases(samples);
@@ -192,6 +196,11 @@ int main(int argc, char** argv) {
       throw std::runtime_error("usage: encoder_block_fused FIXTURE_DIR ITERATIONS POOL_SHARES XCLBIN [LAYERS]");
     static_assert(kRows == whisper_bench::kRows && kDim == whisper_bench::kWidth &&
                   kHeads == whisper_bench::kHeads);
+#elif defined(WHISPER_BENCH_WARM_CASCADE)
+    if (argc < 6 || argc > 7 || (argc == 7 && std::string_view(argv[6]) != "split"))
+      throw std::runtime_error("usage: encoder_block_warm FIXTURE ITERATIONS POOL_SHARES WARM_BUNDLE LAYERS [split]");
+    const std::filesystem::path bundle(argv[4]);
+    const bool warm_context = argc == 6;
 #else
     if (argc < 2 || argc > 6)
       throw std::runtime_error("usage: encoder_block FIXTURE_DIR [ITERATIONS [POOL_SHARES [CASCADE_DESIGNS [LAYERS]]]]");
@@ -227,6 +236,12 @@ int main(int argc, char** argv) {
     auto device = gufo::npu::Device::Open();
     const char* requested = std::getenv("WHISPER_BENCH_ENCODER_PROJECTION");
     const bool use_q8 = requested && std::string_view(requested) == "q8";
+#ifdef WHISPER_BENCH_WARM_CASCADE
+    if (use_q8) throw std::runtime_error("cascade warm switch requires BFP projections");
+    const auto bfp_design = bundle / "mm";
+#else
+    const auto bfp_design = use_q8 ? std::filesystem::path{} : gufo::npu::FindDesign("bfpgemm");
+#endif
     if (requested && !use_q8 && std::string_view(requested) != "bfp")
       throw std::runtime_error("WHISPER_BENCH_ENCODER_PROJECTION must be bfp or q8");
     const auto arena_bytes = kPackedBytesPerLayer * std::max(2u, layer_count) * (use_q8 ? 2 : 1);
@@ -235,7 +250,7 @@ int main(int argc, char** argv) {
     if (use_q8)
       q8.emplace(gufo::npu::Q8Gemm::Open(device, gufo::npu::FindDesign("q8gemm"), arena_bytes));
     else
-      gemm.emplace(gufo::npu::BfpGemm::Open(device, gufo::npu::FindDesign("bfpgemm"), arena_bytes));
+      gemm.emplace(gufo::npu::BfpGemm::Open(device, bfp_design, arena_bytes));
     const auto project = [&](int id, const float* input, float* output) {
       if (q8) q8->Run(id, input, kRows, output);
       else gemm->Run(id, input, kRows, output);
@@ -276,6 +291,8 @@ int main(int argc, char** argv) {
     const auto cpu_attention = [&](Timing&) { host::Attention(args, all_keys); };
 #ifdef WHISPER_BENCH_FUSED
     constexpr auto device_mode = "fused";
+#elif defined(WHISPER_BENCH_WARM_CASCADE)
+    const auto* device_mode = warm_context ? "cascade_warm" : "cascade_split";
 #else
     constexpr auto device_mode = "cascade";
 #endif
@@ -291,10 +308,35 @@ int main(int argc, char** argv) {
     const bool compare_device = true;
 #else
     std::optional<whisper_turbo::CascadeEncoderAttention> cascade;
+#ifdef WHISPER_BENCH_WARM_CASCADE
+    cascade.emplace(device, bundle / "attn");
+    std::optional<whisper_turbo::CascadeEncoderAttention> shared;
+    auto& program = gemm->program();
+    gufo::npu::Instructions to_attn, to_mm;
+    const auto reconfigure = [&](const gufo::npu::Instructions& instructions) {
+      const auto start = Clock::now();
+      program.Start(instructions, {}).Wait();
+      return Millis(start);
+    };
+    if (warm_context) {
+      to_attn = program.LoadInstructions(bundle / "switch/to_attn.txn");
+      to_mm = program.LoadInstructions(bundle / "switch/to_mm.txn");
+      reconfigure(to_attn);
+      shared.emplace(program, bundle / "attn");
+      reconfigure(to_mm);
+    }
+#else
     if (argc > 4) cascade.emplace(device, argv[4]);
+#endif
     const bool compare_device = cascade.has_value();
     const auto fused_attention = [&](Timing& timing) {
+#ifdef WHISPER_BENCH_WARM_CASCADE
+      if (warm_context) timing.to_attn = reconfigure(to_attn);
+      const auto t = (warm_context ? *shared : *cascade).RunProfiled(qkvbuf.data(), attention.data());
+      if (warm_context) timing.to_mm = reconfigure(to_mm);
+#else
       const auto t = cascade->RunProfiled(qkvbuf.data(), attention.data());
+#endif
       timing.fused_dispatch = t.dispatch_ms;
       timing.fused_pack = t.pack_ms + t.sync_to_ms;
       timing.fused_unpack = t.unpack_ms + t.sync_from_ms;
@@ -360,6 +402,12 @@ int main(int argc, char** argv) {
     std::cout << "setup_ms=" << Millis(setup) << '\n';
     std::vector<Timing> layer_pass(layer_count);
     bool verified = true;
+#ifdef WHISPER_BENCH_WARM_CASCADE
+    enum class Check { None, Capture, Compare };
+    auto checked = Check::None;
+    struct LayerOutput { std::vector<float> qkv, attended, result; };
+    std::vector<LayerOutput> split_output(warm_context ? layer_count : 0);
+#endif
     const auto pass = [&](auto run_attention, const char* verify_mode = nullptr, bool diagnostic_only = false) {
       const auto start = Clock::now();
       Timing total;
@@ -368,12 +416,33 @@ int main(int argc, char** argv) {
         const auto& layer = layers[i];
         const auto t = run_layer(layer, input, run_attention);
         layer_pass[i] = t;
+#ifdef WHISPER_BENCH_WARM_CASCADE
+        if (checked == Check::Capture) {
+          split_output[i] = {qkvbuf, attention, result};
+        } else if (checked == Check::Compare) {
+          const auto& expected = split_output[i];
+          const auto same = [&](const auto& actual, const auto& reference, const char* phase) {
+            const auto difference = std::mismatch(actual.begin(), actual.end(), reference.begin());
+            if (difference.first != actual.end())
+              throw std::runtime_error("warm and split " + std::string(phase) + " differ at layer " +
+                                       std::to_string(i) + ", element " +
+                                       std::to_string(difference.first - actual.begin()) + " (" +
+                                       std::to_string(*difference.first) + " vs " +
+                                       std::to_string(*difference.second) + ")");
+          };
+          same(qkvbuf, expected.qkv, "QKV");
+          same(attention, expected.attended, "attention");
+          same(result, expected.result, "layer output");
+        }
+#endif
         total.busy += t.busy;
         total.fused_dispatch += t.fused_dispatch;
         total.fused_pack += t.fused_pack;
         total.fused_unpack += t.fused_unpack;
         total.sync_to += t.sync_to;
         total.sync_from += t.sync_from;
+        total.to_attn += t.to_attn;
+        total.to_mm += t.to_mm;
         total.out_projection_busy += t.out_projection_busy;
         for (std::size_t p = 0; p < kNames.size(); ++p) total.phase[p] += t.phase[p];
         if (verify_mode && !Verify(verify_mode, "layer=" + std::to_string(i), layer.reference, result) && !diagnostic_only)
@@ -395,7 +464,21 @@ int main(int argc, char** argv) {
     fused.VerifyWrites();
 #else
     if (compare_device) {
+#ifdef WHISPER_BENCH_WARM_CASCADE
+      if (warm_context) {
+        checked = Check::Capture;
+        pass([&](Timing&) { cascade->Run(qkvbuf.data(), attention.data()); });
+        checked = Check::Compare;
+      }
+#endif
       const auto timing = pass(fused_attention, device_mode, true);
+#ifdef WHISPER_BENCH_WARM_CASCADE
+      if (warm_context) {
+        checked = Check::None;
+        split_output.clear();
+        std::cout << "all warm and split QKV, attention, and layer outputs identical\n";
+      }
+#endif
       if (!(timing.fused_dispatch > 0))
         throw std::runtime_error("cascade profile reported no attention dispatch");
     }
@@ -427,6 +510,9 @@ int main(int argc, char** argv) {
       Report("cpu", cpu_samples);
       Report(device_mode, fused_samples);
 
+#ifdef WHISPER_BENCH_WARM_CASCADE
+      if (warm_context) return 0;  // For this control the split arm already measures hot dispatch.
+#endif
       // Reuse the last-layer buffers and QKV, but stop dispatching GEMMs.
       // This is a scheduling comparison, not a direct switch measurement.
       if (last_cpu) pass(fused_attention);

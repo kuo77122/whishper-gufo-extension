@@ -7,7 +7,9 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace whisper_turbo {
 
@@ -19,7 +21,18 @@ class CascadeEncoderAttention {
   static constexpr char Schedule[] = "cascade.insts";
 
   CascadeEncoderAttention(gufo::npu::Device& device, const std::filesystem::path& designs)
-      : program_(gufo::npu::Program::Load(device, designs / Image)),
+      : CascadeEncoderAttention(gufo::npu::Program::Load(device, designs / Image), nullptr, designs) {}
+  // The caller holds the program and selects the cascade configuration
+  // before constructing or using this adapter.
+  CascadeEncoderAttention(gufo::npu::Program& program, const std::filesystem::path& designs)
+      : CascadeEncoderAttention(std::nullopt, &program, designs) {}
+  CascadeEncoderAttention(CascadeEncoderAttention&&) = delete;
+  CascadeEncoderAttention& operator=(CascadeEncoderAttention&&) = delete;
+
+ private:
+  CascadeEncoderAttention(std::optional<gufo::npu::Program> own, gufo::npu::Program* shared,
+                          const std::filesystem::path& designs)
+      : own_(std::move(own)), program_(own_ ? *own_ : *shared),
         instructions_(program_.LoadInstructions(designs / Schedule)),
         q_(program_.Allocate(Bytes, 3)), k_(program_.Allocate(Bytes, 4)),
         v_(program_.Allocate(Bytes, 5)), out_(program_.Allocate(Bytes, 6)) {
@@ -29,6 +42,8 @@ class CascadeEncoderAttention {
       std::ranges::fill(buffer->as<std::uint16_t>(), 0);
     auto pad = v_.as<std::uint16_t>().subspan(Elements);
     std::ranges::fill(pad, Bf16(32.0f));
+    std::ranges::fill(out_.as<std::uint16_t>().first(Elements), 0x7fc0);
+    out_.ToDevice();
     Dispatch();
     if (!std::ranges::all_of(out_.as<std::uint16_t>().first(Elements),
                              [](auto bits) { return (bits & 0x7fffu) == 0; }))
@@ -36,6 +51,7 @@ class CascadeEncoderAttention {
     std::ranges::fill(pad, 0);
   }
 
+ public:
   struct Timing { double pack_ms, sync_to_ms, dispatch_ms, sync_from_ms, unpack_ms; };
   void Run(const float* qkv, float* output) { RunImpl<false>(qkv, output); }
   Timing RunProfiled(const float* qkv, float* output) { return RunImpl<true>(qkv, output); }
@@ -105,7 +121,8 @@ class CascadeEncoderAttention {
     return static_cast<std::uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
   }
 
-  gufo::npu::Program program_;
+  std::optional<gufo::npu::Program> own_;
+  gufo::npu::Program& program_;
   gufo::npu::Instructions instructions_;
   gufo::npu::Buffer q_, k_, v_, out_;
 };
