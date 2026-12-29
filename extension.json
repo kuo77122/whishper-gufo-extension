@@ -2,7 +2,7 @@
   "schema": 1,
   "name": "whisper_turbo",
   "version": "0.1.0",
-  "api_version": ">= 0.3.138",
+  "api_version": ">= 0.3.138, < 0.3.139",
   "entry": "whisper_turbo_register",
   "registration_target": "gufo_whisper_turbo",
   "depends": [],
@@ -26,7 +26,7 @@
     "type": "string",
     "commands": ["serve asr", "transcribe"],
     "providers": ["whisper-large-v3-turbo"],
-    "help": "Experimental NPU+CPU encoder attention: amd, cpu, native or cascade (default: amd)"
+    "help": "NPU+CPU encoder attention: use cascade for the independent NPU+CPU path (legacy default: amd; also accepts cpu or native)"
   }, {
     "name": "--whisper-cascade-short-designs",
     "type": "path",
@@ -62,13 +62,13 @@
     "type": "boolean",
     "commands": ["serve asr", "transcribe"],
     "providers": ["whisper-large-v3-turbo"],
-    "help": "Experimental: run all Whisper model stages on a gfx1151 GPU through HIP (no NPU required)"
+    "help": "Run Whisper model stages on a gfx1151 GPU through HIP (no NPU required)"
   }],
   "models": [{
     "id": "whisper-large-v3-turbo",
     "provider": "whisper-large-v3-turbo",
     "license": "mit",
-    "description": "OpenAI Whisper large-v3-turbo for AMD XDNA2 NPU",
+    "description": "OpenAI Whisper large-v3-turbo for AMD Strix Halo: XDNA2 NPU plus CPU or gfx1151 HIP",
     "components": [{
       "role": "weights",
       "option": "--model",
