@@ -9,6 +9,7 @@ from fleurs import percentiles
 
 BACKENDS = {
     "cpu": "gufo-bfpgemm+cpu-attention",
+    "cascade": "gufo-bfpgemm+cascade-attention",
     "native": "gufo-bfpgemm+native-aie-attention",
     "amd": "gufo-bfpgemm+xrt-attention",
 }
@@ -36,7 +37,8 @@ def request(url, mode, audio):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cpu", required=True, help="Gufo transcription endpoint using CPU attention")
-    parser.add_argument("--native", required=True, help="Gufo transcription endpoint using native attention")
+    parser.add_argument("--native", help="Gufo transcription endpoint using native attention")
+    parser.add_argument("--cascade", help="Gufo transcription endpoint using MLIR-AIR cascade attention")
     parser.add_argument("--amd", help="Optional Gufo transcription endpoint using AMD attention")
     parser.add_argument("--rounds", type=int, default=10)
     parser.add_argument("--out", type=Path, required=True)
@@ -45,6 +47,8 @@ def main():
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     modes = tuple(mode for mode in BACKENDS if getattr(args, mode))
+    if len(modes) < 2:
+        parser.error("add at least one attention backend to compare against CPU")
     with args.out.open("x", encoding="utf-8") as output:
         for audio in args.audio:
             timings = {mode: [] for mode in modes}

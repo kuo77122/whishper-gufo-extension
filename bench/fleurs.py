@@ -131,6 +131,11 @@ def run(args):
     language, _ = LOCALES[args.locale]
     settings = {"kind": "http", "url": args.url.rstrip("/"), "model": args.model,
                 "require_npu": args.require_npu}
+    expected_backends = {stage: backend for stage, backend in
+                         (("audio_encoder", args.encoder_backend), ("text_decoder", args.decoder_backend))
+                         if backend}
+    if expected_backends:
+        settings["expected_backends"] = expected_backends
     records = resume(args, rows, settings)
     pending = [(key, path) for key, (path, _) in rows.items() if key not in records]
     for _, path in pending[:args.warmup]:
@@ -148,6 +153,11 @@ def run(args):
                 if (info.get("device_type") != "npu" or info.get("execution_verified") is not True
                         or info.get("cpu_fallback") is not False):
                     raise ValueError(f"sentence {key}: missing verified NPU execution for {stage}")
+        for stage, backend in expected_backends.items():
+            info = response.get("inference_provenance", {}).get(stage, {})
+            if (info.get("backend") != backend or info.get("execution_verified") is not True
+                    or info.get("cpu_fallback") is not False):
+                raise ValueError(f"sentence {key}: expected verified {stage} backend {backend}, got {info}")
         records[key] = {"file": path, "text": response["text"], "ms": elapsed}
         checkpoint(args, split, records, settings)
     report(split, records)
@@ -233,6 +243,8 @@ def main():
     collect.add_argument("--warmup", type=int, default=10)
     collect.add_argument("--timeout", type=float, default=60)
     collect.add_argument("--require-npu", action="store_true")
+    collect.add_argument("--encoder-backend", help="require the reported audio encoder backend")
+    collect.add_argument("--decoder-backend", help="require the reported text decoder backend")
     baseline = commands.add_parser("reference", parents=[common, inputs], help="record OpenAI Whisper Turbo FP32")
     baseline.add_argument("--cache", type=Path, required=True, help="local directory for the official checkpoint")
     baseline.add_argument("--device", default="cpu")
