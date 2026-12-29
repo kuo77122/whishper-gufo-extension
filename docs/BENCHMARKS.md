@@ -2,28 +2,31 @@
 
 ## Accuracy: FLEURS
 
-Evaluate the complete test split for each listed locale, using the first recording per sentence ID as in the Cohere Transcribe Gufo extension. The [pinned FLEURS revision](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd) supplies both the audio and the human reference text. Each Gufo server receives the known language and returns `verbose_json` with native timestamps. Both use full 1,500-position encoder windows. The evaluator requires verified encoder and decoder provenance on every scored request.
+Evaluate the complete test split for each listed locale, using the first recording per sentence ID as in the Cohere Transcribe Gufo extension. The [pinned FLEURS revision](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd) supplies both the audio and the human reference text. All three backends receive the known language and return `verbose_json` with timestamps, using full 1,500-position encoder windows. The evaluator checks encoder and decoder provenance on each Gufo request and checks the reported language on each whisper.cpp request.
 
-Scores pool edit counts and reference units across a locale. The scorer lowercases NFC text and ignores punctuation, whitespace for CER, and parenthesized asides. Use English WER and character error rate (CER) for Mandarin and Japanese: splitting on spaces is not a useful word segmenter for the latter two. For Mandarin, also report CER after both sides are mapped to simplified Chinese using OpenCC `t2s`. These are monolingual read-speech tests, not a code-switching or timestamp accuracy benchmark. The reference engines in the speed table were not evaluated on these splits.
+Scores pool edit counts and reference units across a locale. The scorer lowercases NFC text and ignores punctuation, whitespace for CER, and parenthesized asides. Use English WER and character error rate (CER) for Mandarin and Japanese: splitting on spaces is not a useful word segmenter for the latter two. For Mandarin, also report CER after both sides are mapped to simplified Chinese using OpenCC `t2s`. These are monolingual read-speech tests, not a code-switching or timestamp accuracy benchmark. The whisper.cpp comparison uses the same Vulkan Q5_0 build and decoding settings as the speed benchmark below; it compares those configurations, not quantization alone. FastFlowLM was not evaluated on these splits.
 
-| Locale | Clips per backend | Metric | Gufo NPU + CPU | Gufo HIP |
-| --- | ---: | --- | ---: | ---: |
-| English (`en_us`) | 350 | WER | 6.742% | 6.794% |
-| English (`en_us`) | 350 | CER | 3.836% | 3.868% |
-| Mandarin (`cmn_hans_cn`) | 349 | CER | 7.899% | 7.859% |
-| Mandarin (`cmn_hans_cn`) | 349 | CER after OpenCC `t2s` | 7.843% | 7.803% |
-| Japanese (`ja_jp`) | 321 | CER | 6.725% | 6.774% |
+| Locale | Clips per backend | Metric | Gufo NPU + CPU | Gufo HIP | whisper.cpp Vulkan Q5_0 |
+| --- | ---: | --- | ---: | ---: | ---: |
+| English (`en_us`) | 350 | WER | 6.742% | 6.794% | 7.488% |
+| English (`en_us`) | 350 | CER | 3.836% | 3.868% | 3.788% |
+| Mandarin (`cmn_hans_cn`) | 349 | CER | 7.899% | 7.859% | 8.003% |
+| Mandarin (`cmn_hans_cn`) | 349 | CER after OpenCC `t2s` | 7.843% | 7.803% | 8.003% |
+| Japanese (`ja_jp`) | 321 | CER | 6.725% | 6.774% | 6.750% |
 
-Both backends completed all 1,020 clips. No locale's primary score differs by more than 0.06 percentage points between backends. This does not establish equivalence on untested locales or individual clips.
+All three backends completed the same 1,020 clips. Gufo's English WER is 0.69–0.75 percentage points lower than whisper.cpp's, while whisper.cpp has slightly lower English CER. Gufo's Mandarin CER is 0.16–0.20 percentage points lower after script normalization. Japanese CER differs by less than 0.05 percentage points across all three. These are observed corpus scores, not an equivalence claim for individual clips or other locales.
 
 ### Reproduce the accuracy measurements
 
-Start the desired `gufo serve asr` backend with the options in the [README](../README.md). Set `FLEURS_DIR` to the directory with a `test.tsv` and extracted `test/` WAVs per locale. Set `ASR_URL` to the server base URL, `BENCH_OUT` to an existing output directory, and `BACKEND` to `hip` or `npu`.
+Start `gufo serve asr` with the options in the [README](../README.md), or start the Vulkan `whisper-server` with `--threads 8` and the Q5_0 model below. Leave the default `/inference` route enabled for whisper.cpp. Set `FLEURS_DIR` to the directory with a `test.tsv` and extracted `test/` WAVs per locale. Set `ASR_URL` to the server base URL, `BENCH_OUT` to an existing output directory, and `BACKEND` to `hip`, `npu`, or `vulkan`.
 
 ```sh
 case "$BACKEND" in
-  hip) enc=hip-bf16-gemm+flash64; dec=hip-bf16-prefill+w8a32-decode ;;
-  npu) enc=gufo-bfpgemm+cascade-attention; dec=gufo-bfpgemm-prefill+cpu-vnni-decode ;;
+  hip) set -- --encoder-backend hip-bf16-gemm+flash64 \
+      --decoder-backend hip-bf16-prefill+w8a32-decode ;;
+  npu) set -- --encoder-backend gufo-bfpgemm+cascade-attention \
+      --decoder-backend gufo-bfpgemm-prefill+cpu-vnni-decode ;;
+  vulkan) set -- --whisper-cpp ;;
   *) exit 2 ;;
 esac
 for locale in en_us cmn_hans_cn ja_jp; do
@@ -31,7 +34,7 @@ for locale in en_us cmn_hans_cn ja_jp; do
   predictions="$BENCH_OUT/$BACKEND-$locale.json"
   python3 bench/fleurs.py run --locale "$locale" --tsv "$corpus/test.tsv" \
     --audio "$corpus/test" --out "$predictions" --url "$ASR_URL" \
-    --encoder-backend "$enc" --decoder-backend "$dec" --warmup 3
+    --warmup 3 "$@"
   python3 bench/fleurs.py score --locale "$locale" --tsv "$corpus/test.tsv" \
     --predictions "$predictions"
 done

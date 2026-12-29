@@ -16,6 +16,7 @@ from pathlib import Path
 
 REVISION = "70bb2e84b976b7e960aa89f1c648e09c59f894dd"
 LOCALES = {"en_us": ("en", "wer"), "cmn_hans_cn": ("zh", "cer"), "ja_jp": ("ja", "cer")}
+WHISPER_CPP_LANGUAGE_NAMES = {"en": "english", "zh": "chinese", "ja": "japanese"}
 
 
 def load_split(path):
@@ -67,20 +68,27 @@ def score(rows, predictions, metric, convert=None):
     return 100 * edits / units
 
 
-def transcribe(url, language, model, path, timeout):
+def transcribe(url, language, model, path, timeout, *, whisper_cpp=False):
     boundary = secrets.token_hex(16)
     fields = {"model": model, "language": language, "response_format": "verbose_json"}
+    endpoint = "/v1/audio/transcriptions"
+    if whisper_cpp:
+        endpoint = "/inference"
+        fields.update(temperature="0", temperature_inc="0")
     body = "".join(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'
                    for key, value in fields.items())
     body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
              'filename="audio.wav"\r\nContent-Type: audio/wav\r\n\r\n')
     request = urllib.request.Request(
-        url.rstrip("/") + "/v1/audio/transcriptions",
+        url.rstrip("/") + endpoint,
         data=body.encode() + path.read_bytes() + f"\r\n--{boundary}--\r\n".encode(),
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.load(response)
+        result = json.load(response)
+    if whisper_cpp and result.get("language") not in (language, WHISPER_CPP_LANGUAGE_NAMES[language]):
+        raise ValueError(f"{path}: expected whisper.cpp language {language}, got {result.get('language')!r}")
+    return result
 
 
 def percentiles(times):
@@ -129,8 +137,8 @@ def report(split, records):
 def run(args):
     split, rows = input_rows(args)
     language, _ = LOCALES[args.locale]
-    settings = {"kind": "http", "url": args.url.rstrip("/"), "model": args.model,
-                "require_npu": args.require_npu}
+    settings = {"kind": "whisper.cpp-http" if args.whisper_cpp else "http",
+                "url": args.url.rstrip("/"), "model": args.model, "require_npu": args.require_npu}
     encoders = args.encoder_backend or []
     expected_backends = {}
     if encoders:
@@ -142,11 +150,12 @@ def run(args):
     records = resume(args, rows, settings)
     pending = [(key, path) for key, (path, _) in rows.items() if key not in records]
     for _, path in pending[:args.warmup]:
-        transcribe(args.url, language, args.model, args.audio / path, args.timeout)
+        transcribe(args.url, language, args.model, args.audio / path, args.timeout, whisper_cpp=args.whisper_cpp)
     for key, path in pending:
         start = time.perf_counter()
         try:
-            response = transcribe(args.url, language, args.model, args.audio / path, args.timeout)
+            response = transcribe(args.url, language, args.model, args.audio / path, args.timeout,
+                                  whisper_cpp=args.whisper_cpp)
         except OSError as error:
             raise RuntimeError(f"FLEURS {args.locale} {key}, {path}: {error}") from error
         elapsed = (time.perf_counter() - start) * 1000
@@ -259,6 +268,8 @@ def main():
     collect.add_argument("--warmup", type=int, default=10)
     collect.add_argument("--timeout", type=float, default=60)
     collect.add_argument("--require-npu", action="store_true")
+    collect.add_argument("--whisper-cpp", action="store_true",
+                         help="use whisper-server /inference with temperature fallback disabled")
     collect.add_argument("--encoder-backend", action="append",
                          help="allowed audio encoder backend (repeat for multiple window shapes)")
     collect.add_argument("--decoder-backend", help="require the reported text decoder backend")
@@ -282,6 +293,8 @@ def main():
         root.error("--limit must be nonnegative")
     if args.command == "reference":
         return reference(args)
+    if args.whisper_cpp and (args.require_npu or args.encoder_backend or args.decoder_backend):
+        root.error("--whisper-cpp cannot report Gufo backend provenance")
     if args.warmup < 0 or args.timeout <= 0:
         root.error("--warmup must be nonnegative; --timeout must be positive")
     return run(args)
