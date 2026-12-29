@@ -645,6 +645,15 @@ python3 bench/compare_whisper_backends.py \
 
 純 HIP 在這次共跑快於 Vulkan ASR，但仍拖慢同一張 iGPU 上的 LLM；優先保留 LLM 容量時，另有前述 NPU＋CPU。逐筆資料在 `rocm-hip/restart-split/coload.jsonl`（基準腳本的 `npu` 欄值在這一輪代表純 HIP，比對的是 HIP provenance）。
 
+#### 純 HIP 待做
+
+| 待做 | 對照與驗收 |
+| --- | --- |
+| Attention 直接寫 BF16 | 保留 FP32 累積與原有轉型規則；省去中間 FP32 輸出和 `as_bf16` 派送。先比 BF16 張量，再比完整 encoder 與 HTTP P50／P95。 |
+| 固定語言、無時間戳的 GPU greedy | 保留 token 抑制、有限值檢查和同分處理，主機只收選中的 token；比對逐 token 序列及長檔端到端時間。不改有時間戳路徑。 |
+| 短檔 encoder 長度分桶 | 以固定 1,500 列為對照。減少尾端 padding 會改變 attention；除了快，還要過雙語 FLEURS、尾端文字和跨窗時間戳。 |
+| CLI 冷啟動 | 既有 JFK 測到 HIP 模型載入約 1.97 秒。先拆開讀取、權重轉換、上傳和初始化，找出最大項；冷啟動與常駐服務延遲分開驗收。 |
+
 ## 不依賴外部資產的 NPU encoder attention
 
 在 Strix Halo 的八欄 XDNA2 上，用自己的 AIE 原始碼編譯融合 attention。每欄把 32 個 query 分給四個 worker，廣播每段 K/V；每個 worker 在 tile 上做 BF16 分塊矩陣乘法和線上 softmax，以 FP32 累積，不將 score 送回主機。保留 1,500 個 key，最後一段只遮罩額外的四個 padding key。未使用 FastFlowLM 的設計檔或派送程式。首輪裝置逾時：將宿主 DMA 的兩個 BF16 輸入改用 32-bit 傳輸字宣告，並將 K/V 複讀改成完整一個 head 的線性搬運後，才成功跑完。兩項同時修改，未單獨歸因。
@@ -918,7 +927,7 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_block" 
 
 `FOUR_LAYER_FIXTURE` 由 `prepare_encoder_fixture.py --layers 4` 產生。逐階段資料與 Gufo BFP 記錄在本機 `air-cascade/cascade-stack4-{1,2}{,.bfp}.log`。
 
-#### 待做：八欄共用上下文與 STEEL 對照
+#### 歷史計畫：八欄共用上下文與 STEEL 對照
 
 1. **優先：Gufo BFP ↔ MLIR-AIR cascade 全八欄 warm switch。** 先用同一份四層 JFK fixture 比較分離與共用上下文。保持相同權重、兩套八欄核心、1,500-key 遮罩與排版；只改上下文及切換交易。量四層總 P50／P95、雙向切換、attention 派送到完成，以及回到 BFP 後第一個 O 投影。先核對 QKV、attention 與最終輸出相同。分離上下文基準為 **61.15–61.52 ms P50／61.77–62.16 ms P95**；這不是共用版已達成的數字。若四層時間確實下降，再做同機 HTTP P50／P95 與 FLEURS WER／CER 對照。單層 L2 不作轉錄驗收門檻。
 2. **候選：[STEEL（arXiv:2607.09385）§IV–V](https://arxiv.org/html/2607.09385v1#S4)。** 現有 cascade 讓每個 tile 針對一段 K/V 完成整條 attention，再合併局部結果。STEEL 把 QK、線上 softmax、PV 分給不同 AIE 核心，重疊執行；可借其 K/V 廣播、MemTile DMA 排版及各段等待量測。代價是中間權重需跨核心搬運，且多個消費者共用廣播時，最慢的一段可能阻塞其他段。論文的 causal mask 排程收益不能套用到 Whisper encoder；省電與對較舊基準的倍率也不是對我們現有 cascade 的延遲預測。先不移植整套 STEEL；若共用上下文後 attention 本身仍是瓶頸，再以同一份 1,500-key 非因果 QKV，比較三段流水線和現有 cascade 的 P50／P95、各段等待及 MemTile 流量。
@@ -978,3 +987,11 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_block_w
 探針的 `--lock-replay-output` 只接受這組已確認的差異，將相同的 24 筆清零寫入插在核心解除重設之前。靜態比對變為 **0／102,648**，但同一份固定 QKV 真機結果仍是：原生上下文重播 **6／6 逐值一致**；BFP 上下文首次切入或先執行 BFP 後切入 **9／9 不一致**（相對 L2 **9.80%–21.87%**）。這個靜態比對只涵蓋 cascade CDO 寫過的位址，不等於硬體狀態快照；未比較僅由 BFP 寫入的位址，也無法證明重設及 DMA 啟動順序等效。
 
 重跑時以 BFP 與 cascade 的編譯器 CDO 目錄和原始 `switch/to_attn.txn` 為輸入，使用 `--lock-replay-output` 把新交易寫到另一個 bundle；其他映像、指令及 `to_mm.txn` 不變。用 `native-replay`、`first` 和 `after-bfp` 比對。原始紀錄：本機 `cascade-warm/boot-diff.log` 與 `cascade-warm/lock-replay-vHkL/`。**階段結論：封存全八欄 warm switch，保留分離上下文；目前沒有可報的效能收益。**
+
+#### NPU 待做：保留分離上下文，不占用 iGPU
+
+1. **優先隔離 attention 後的輸出投影等待。** 用同一份已算好的 attention 張量與同一個 Gufo BFP `O` 投影，比較連跑 BFP 與 cascade 完成後立刻派送；各自拆開打包、提交、等待和解包，也分開看第一次及後續 BFP 派送。現有四層 `O` 投影送出到完成約 11.6 ms，CPU attention 對照約 2.6 ms；差額不是已確認的切換成本。先找出可改善的區段，不重開共用上下文。
+2. **短檔的 NPU encoder 長度分桶。** 先做一個 15 秒／750 列的全八欄探針，讓 BFP 投影和 cascade 都少算列；不是只在仍執行 1,500 列的核心多加遮罩。保留 30 秒原路徑作對照。縮窗不是等價轉換，只有固定音檔端到端 P50／P95 下降、雙語 FLEURS 與窗尾／時間戳不退才採用。
+3. **STEEL 只借排程，不整套移植。** 若獨立 cascade 的瓶頸是搬運或等待，先試 K/V 廣播、雙緩衝及搬運與運算重疊，維持 1,500-key 非因果 attention 與現有精度；用固定真實 QKV 對照原核心，再接四層。若瓶頸仍在 BFP 和 cascade 交替派送，這項延後。
+
+以現有 `cascade + CPU decoder` 為基準，不把整個 decoder 搬回 NPU 當近期目標。最終量單跑與 iGPU LLM 共跑的 ASR P50／P95，並同時記錄 LLM 首字時間與生成速率。
