@@ -776,3 +776,32 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_cascade
 ```
 
 無遮罩版將建置及執行參數都改為 `1536`；BF16 對照建置時加 `--bf16`，另存到不同目錄。原始量測在本機 `air-cascade/final-*.log`。
+
+### Cascade 精度拆解：先修正重縮放，不更換矩陣路徑
+
+固定八欄、BFP16 矩陣乘法、1,500 個有效 key，以及第 20／27／29／30 層的 QKV。表內為四個問題層的相對 L2 與 attention P50；原版及指數對照每層量 20 次，單獨開啟上游融合合併的探針量 10 次。
+
+| 改動 | 四層相對 L2 | 四層 P50 |
+| --- | ---: | ---: |
+| 原 cascade | 2.098–3.132% | 3.66–3.75 ms |
+| 上游融合合併：兩項乘積共用 FP32 累加，再寫回 BF16 | 2.089–3.126% | 3.24–3.35 ms |
+| 只把區塊內權重的指數換成多項式 | 1.854–2.635% | 21.75–22.37 ms |
+| 只把局部區塊間及跨核心合併的重縮放換成多項式 | 1.032–1.313% | 4.08–4.39 ms |
+| 兩處都用多項式＋上游融合合併 | 0.841–1.040% | 21.94–22.29 ms |
+| 重縮放用多項式，權重改成硬體 `exp2(x/2)` 再平方 | 1.559–2.109% | 6.13–6.50 ms |
+
+**重縮放是目前已驗證的主要誤差來源。** `exp_up_minus_u` 同時用於單核心內和跨核心合併；這輪未把兩處拆開，也未把局部 `PV` 累加緩衝改成 FP32。融合合併本身減少寫回 BF16 的次數，但誤差幾乎沒變。把多項式放進最內層的每個權重，雖讓第 20、27 層通過，第 29、30 層仍為 **1.026%／1.040%**，且速度優勢消失。權重多項式版本在 2 KiB tile stack 下未通過非零 padding 測試；只增到 4 KiB 後通過。保留 1% 門檻與現有正式後端。
+
+用上一節的工具環境重跑「只改重縮放」的變體，重用 `encoder_cascade` 和相同的 `QKV_DUMP`：
+
+```sh
+python bench/cascade_exp2_ablation.py \
+  "$MLIR_AIR_SOURCE/programming_examples/flash_attention/kernel_fusion_based/attn_npu2.cc" \
+  "$REBASE_KERNEL" rebase
+python bench/build_encoder_cascade.py "$MLIR_AIR_SOURCE" "$CASCADE_DESIGNS" \
+  --valid-keys 1500 --kernel-source "$REBASE_KERNEL"
+sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_cascade" \
+  "$QKV_DUMP" "$CASCADE_DESIGNS" 1500 20
+```
+
+要測其他變體，改用 `weights` 或 `both`，並在建置時加 `--stack-size 4096`；`--square-weights` 和 `--fused-merge` 分別開啟平方與上游融合合併。原始結果在本機 `air-cascade/{verified,stack,large,ablation}-*.log`。
