@@ -5,7 +5,9 @@
 #include <gufo/ext/registry.hpp>
 
 #include "cascade_encoder_attention.hpp"
+#ifdef WHISPER_LEGACY_XRT
 #include "fused_attention_kernel.hpp"
+#endif
 #include "npu_encoder_attention.hpp"
 #include "whisper_audio.hpp"
 #include "whisper_decode_policy.hpp"
@@ -81,11 +83,13 @@ class NpuStages {
   NpuStages(Weights& weights, const fs::path& designs, bool cpu_attention, bool cpu_decoder, bool hip_decoder,
             EncoderAttention mode, const fs::path& short_designs)
       : device(gufo::npu::Device::Open()),
+#ifdef WHISPER_LEGACY_XRT
         amd_plan(mode == EncoderAttention::kAmd
                      ? std::optional<whisper_bench::FusedAttentionPlan>(
                            std::in_place, (designs / "encoder_attn.xclbin").string(), designs / "encoder_attn.elf")
                      : std::nullopt),
         amd(amd_plan ? std::make_unique<whisper_bench::FusedAttention>(*amd_plan) : nullptr),
+#endif
         native(mode == EncoderAttention::kNative ? std::make_unique<NpuEncoderAttention>(device, designs) : nullptr),
         cascade(mode == EncoderAttention::kCascade ? std::make_unique<CascadeEncoderAttention>(device, designs) : nullptr),
         short_cascade(short_designs.empty() ? nullptr
@@ -98,8 +102,10 @@ class NpuStages {
             cascade->Run(qkv, out);
           } else if (native) {
             native->Run(qkv, out);
+#ifdef WHISPER_LEGACY_XRT
           } else if (amd) {
             amd->Run(qkv, out);
+#endif
           } else {
             constexpr auto w = Encoder::kWidth;
             constexpr auto heads = NpuEncoderAttention::Heads;
@@ -111,9 +117,19 @@ class NpuStages {
           }
         }), decoder(device, weights, designs, cpu_attention, cpu_decoder, hip_decoder) {}
 
+  bool UsesLegacyAttention() const {
+#ifdef WHISPER_LEGACY_XRT
+    return static_cast<bool>(amd);
+#else
+    return false;
+#endif
+  }
+
   gufo::npu::Device device;
+#ifdef WHISPER_LEGACY_XRT
   std::optional<whisper_bench::FusedAttentionPlan> amd_plan;
   std::unique_ptr<whisper_bench::FusedAttention> amd;
+#endif
   std::unique_ptr<NpuEncoderAttention> native;
   std::unique_ptr<CascadeEncoderAttention> cascade;
   std::unique_ptr<ShortCascadeEncoderAttention> short_cascade;
@@ -181,6 +197,18 @@ class Runner final : public ext::AsrRunner {
     }
 
     try {
+      // Digital silence contains no speech to infer and can trigger a
+      // spurious stock phrase in greedy decode. Do not threshold quiet audio.
+      if (std::ranges::all_of(samples, [](float sample) { return sample == 0.0f; })) {
+        if (cancelled()) return fail("Whisper transcription cancelled");
+        if (request.language && !request.language->empty() && !policy_.HasLanguage(*request.language)) {
+          result->invalid_request = true;
+          return fail("unsupported Whisper language");
+        }
+        result->language = request.language.value_or("");
+        result->timings.total_ms = Ms(start);
+        return true;
+      }
       const auto queued = Clock::now();
       std::unique_lock lock(mutex_, std::defer_lock);
       while (!lock.try_lock_for(std::chrono::milliseconds(20))) {
@@ -295,11 +323,12 @@ class Runner final : public ext::AsrRunner {
     const auto device = npu_->device.name();
     const auto& decoder = npu_->decoder;
     return {.source = "whisper_turbo",
-            .audio_encoder = {npu_->amd ? "gufo-bfpgemm+xrt-attention"
+            .audio_encoder = {npu_->UsesLegacyAttention() ? "gufo-bfpgemm+xrt-attention"
                               : npu_->native ? "gufo-bfpgemm+native-aie-attention"
                               : short_window ? "gufo-bfpgemm+cascade-attention-750"
                               : npu_->cascade ? "gufo-bfpgemm+cascade-attention" : "gufo-bfpgemm+cpu-attention",
-                              npu_->amd || npu_->native || npu_->cascade ? "npu" : "npu+cpu", device, true, false},
+                              npu_->UsesLegacyAttention() || npu_->native || npu_->cascade ? "npu" : "npu+cpu",
+                              device, true, false},
             .text_decoder = {decoder.UsesHip() ? "gufo-bfpgemm-prefill+hip-w8a32-decode"
                               : decoder.UsesCpuProjection() ? "gufo-bfpgemm-prefill+cpu-vnni-decode"
                               : decoder.UsesCpuAttention() ? "gufo-q8gemm+cpu-attention"
@@ -371,8 +400,14 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
     };
     if (!pure_hip) {
       if (attention == EncoderAttention::kAmd) {
+#ifdef WHISPER_LEGACY_XRT
         require("encoder_attn.xclbin");
         require("encoder_attn.elf");
+#else
+        throw std::invalid_argument(
+            "legacy AMD attention is unavailable in the module; use "
+            "--whisper-cpu-decoder --whisper-encoder-attention cascade, or --whisper-hip");
+#endif
       } else if (attention == EncoderAttention::kNative) {
         require(NpuEncoderAttention::Image);
         require(NpuEncoderAttention::Schedule);

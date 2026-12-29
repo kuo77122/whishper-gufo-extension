@@ -48,7 +48,15 @@ cmake -S . -B build/whisper -DCMAKE_BUILD_TYPE=Release \
 cmake --build build/whisper --target gufo --parallel
 ```
 
-A HIP-enabled build can run either backend. Set `ENGINE_ENABLE_HIP=OFF` if you only need NPU + CPU. Native module installation via `gufo extension install` is not a verified distribution route for this candidate.
+A HIP-enabled build can run either backend. Set `ENGINE_ENABLE_HIP=OFF` if you only need NPU + CPU.
+
+With the matching [Gufo v0.45.0 extension SDK](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/extensions.md#what-a-module-build-needs), you can also install the module from a local checkout:
+
+```sh
+gufo extension install "${WHISPER_EXTENSION_DIR:?}"
+```
+
+Select `--whisper-hip` or the cascade NPU + CPU recipe below. The module does not support the source build's legacy AMD attention option. The cascade still needs the matching Gufo NPU runtime and designs.
 
 ## Quickstart
 

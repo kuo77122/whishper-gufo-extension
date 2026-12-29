@@ -27,7 +27,7 @@
     "type": "string",
     "commands": ["serve asr", "transcribe"],
     "providers": ["whisper-large-v3-turbo"],
-    "help": "NPU+CPU encoder attention: use cascade for the independent NPU+CPU path (legacy default: amd; also accepts cpu or native)"
+    "help": "Use cascade for NPU+CPU. Modules do not support legacy amd attention; source builds still default to amd."
   }, {
     "name": "--whisper-cascade-short-designs",
     "type": "path",

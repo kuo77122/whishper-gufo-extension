@@ -20,7 +20,7 @@ CLI and HTTP smoke testing do not establish full ASR conformance. The release sc
 ## Before requesting registry review
 
 1. Confirm a reachable maintainer. The [source is MIT-licensed](../LICENSE); the model has a separate license.
-2. Test `gufo extension install` from a clean supported Gufo SDK and verify real inference through the installed module on both backends. The source-build smoke tests do not qualify a module.
-3. Complete the remaining [ASR conformance checks](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/internal/extension-conformance.md), including HTTP concurrency, cancellation and recovery. Per-language FLEURS does not test code-switching or timestamp fidelity.
-4. Publish a Gufo-format `benchmarks.json` for the measured release revision, with `gfx1151` host provenance. The [registry benchmark validator](https://github.com/gufo-org/gufo-extension#publish-benchmarks) requires the ASR single-request, multi-request, loading, and memory suites. The warm HTTP comparison alone does not cover them.
+2. Verify installation by public Git URL at the exact release commit. Local SDK installation into a host with no built-in Whisper was exercised before submission; it does not prove anonymous Git fetch works.
+3. Review the [ASR conformance checklist](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/internal/extension-conformance.md) against the module evidence. Per-language FLEURS does not test code-switching or timestamp fidelity.
+4. Generate and validate the `gfx1151` results for the registry's single-request, multi-request, loading, and memory suites. `bench/registry_asr.py` runs those suites against an installed module using Gufo's pinned 10-second English fixture. It also checks request isolation, malformed-audio recovery, and disconnect cancellation. It does not report latency to first streamed text, which this release does not benchmark.
 5. Publish the exact reviewed source revision and submit the registry entry with its clean-tree digest. Do not distribute prebuilt kernels in the registry source tree or imply that Gufo has reviewed the extension before approval.

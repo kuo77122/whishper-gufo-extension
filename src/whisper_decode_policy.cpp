@@ -62,6 +62,10 @@ DecodePolicy::DecodePolicy(const Tokenizer& tokenizer, const std::filesystem::pa
   }
 }
 
+bool DecodePolicy::HasLanguage(std::string_view language) const {
+  return std::ranges::find(languages_, language, &decltype(languages_)::value_type::first) != languages_.end();
+}
+
 DecodePolicy::Result DecodePolicy::Run(const Step& step, std::string_view language,
                                        std::string_view context, std::size_t max_tokens,
                                        std::size_t timed_frames, const std::function<bool()>& cancelled) const {

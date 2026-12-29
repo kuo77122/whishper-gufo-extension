@@ -1,12 +1,15 @@
-# Reuse the host's XRT when built into Gufo. The external SDK does not expose
-# the XRT headers, so an SDK build gets them from the matching XRT installation.
-if(NOT TARGET XRT::xrt_coreutil)
-  find_path(_whisper_xrt_headers xrt/xrt_bo.h HINTS "$ENV{XILINX_XRT}/include" /opt/xilinx/xrt/include REQUIRED)
-  find_library(_whisper_xrt_core xrt_coreutil HINTS "$ENV{XILINX_XRT}/lib" /opt/xilinx/xrt/lib REQUIRED)
-  add_library(XRT::xrt_coreutil UNKNOWN IMPORTED)
-  set_target_properties(XRT::xrt_coreutil PROPERTIES
-    IMPORTED_LOCATION "${_whisper_xrt_core}"
-    INTERFACE_INCLUDE_DIRECTORIES "${_whisper_xrt_headers}")
+# The legacy AMD attention adapter uses raw XRT. Modules use the host's
+# public Gufo NPU surface instead, which is also used by the cascade path.
+if(NOT "whisper_turbo" IN_LIST GUFO_EXTENSION_MODULES)
+  if(NOT TARGET XRT::xrt_coreutil)
+    find_path(_whisper_xrt_headers xrt/xrt_bo.h HINTS "$ENV{XILINX_XRT}/include" /opt/xilinx/xrt/include REQUIRED)
+    find_library(_whisper_xrt_core xrt_coreutil HINTS "$ENV{XILINX_XRT}/lib" /opt/xilinx/xrt/lib REQUIRED)
+    add_library(XRT::xrt_coreutil UNKNOWN IMPORTED)
+    set_target_properties(XRT::xrt_coreutil PROPERTIES
+      IMPORTED_LOCATION "${_whisper_xrt_core}"
+      INTERFACE_INCLUDE_DIRECTORIES "${_whisper_xrt_headers}")
+  endif()
+  set(_whisper_legacy_xrt XRT::xrt_coreutil)
 endif()
 
 set(_whisper_hip_source)
@@ -27,11 +30,14 @@ gufo_extension_target(
     src/whisper_text.cpp
     src/whisper_weights.cpp
     ${_whisper_hip_source}
-  LINK_LIBRARIES gufo_ext_runtime XRT::xrt_coreutil Threads::Threads ${_whisper_hip_link})
+  LINK_LIBRARIES gufo_ext_runtime Threads::Threads ${_whisper_legacy_xrt} ${_whisper_hip_link})
 
 if(TARGET gufo_whisper_turbo)
   target_compile_features(gufo_whisper_turbo PRIVATE cxx_std_23)
   target_compile_options(gufo_whisper_turbo PRIVATE -O3)
+  if(_whisper_legacy_xrt)
+    target_compile_definitions(gufo_whisper_turbo PRIVATE WHISPER_LEGACY_XRT)
+  endif()
 endif()
 
 install(FILES "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"
