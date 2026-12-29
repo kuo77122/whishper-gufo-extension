@@ -56,12 +56,7 @@ The script builds `cascade.xclbin` and `cascade.insts` locally for the full 1,50
 
 ## Hardware and results
 
-Tested on Linux x86-64 with AMD Ryzen AI MAX+ 395 (Strix Halo, `gfx1151`). Warm HTTP requests for the same 11-second JFK clip, with native timestamps and no model loading in the timed interval:
-
-| Backend | P50 | P95 |
-| --- | ---: | ---: |
-| NPU + CPU | 605.6 ms | 610.7 ms |
-| HIP | 207.7 ms | 208.6 ms |
+Tested on Linux x86-64 with AMD Ryzen AI MAX+ 395 (Strix Halo, `gfx1151`). See [benchmarks](docs/BENCHMARKS.md) for per-language FLEURS accuracy and warm HTTP comparisons with FastFlowLM and whisper.cpp Vulkan.
 
 The candidate uses the known-good full-window backends. It does not include the newer attention experiment, short-window mode, or hybrid HIP decoding in its supported recipes. JFK agreement is not a general accuracy guarantee. See [release validation and remaining checks](docs/release-validation.md).
 
