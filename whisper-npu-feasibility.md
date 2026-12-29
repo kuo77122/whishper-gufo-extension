@@ -889,3 +889,31 @@ python bench/build_encoder_cascade.py "$MLIR_AIR_SOURCE" "$CASCADE_DESIGNS" \
 重跑時以 `fleurs.py run --encoder-backend gufo-bfpgemm+cascade-attention --decoder-backend gufo-bfpgemm-prefill+cpu-vnni-decode` 收集結果，CPU 組的 encoder 改為 `gufo-bfpgemm+cpu-attention`。將兩份完整結果交給 `compare_fleurs_attention.py --locale LOCALE --tsv TEST_TSV --cpu CPU_JSON --cascade CASCADE_JSON`；華語加 `--converter` 指向讀寫標準輸入輸出的 `t2s` 轉換命令。逐筆資料在本機 `air-cascade/provider-eval/`。
 
 [MLIR-AIR FlashAttention 論文 §6.6 與 §7](https://arxiv.org/html/2609.21264v1#S6.SS6) 提供 XDNA2 資料搬運和輸入變異壓力測試的參考；其合成 QKV 的相關係數不是轉錄品質門檻。若要找出單筆退步的原因，優先用真實 Whisper QKV 找出對分數尺度特別敏感的層與 head。
+
+#### 四層連跑：先量派送等待，再決定要不要融合
+
+使用前四層真實權重與同一 JFK 輸入，上一層的輸出接到下一層。保留同一版 Gufo BFP 投影，只有 attention 換成 cascade 或 CPU。32 個 CPU 執行緒、兩輪各組暖機後交替 20 次。下表是四層合計的 P50 跨輪範圍（ms），各階段各自取分位數，不相加當成實測總延遲。
+
+| 階段 | Gufo CPU attention | Cascade（分離上下文） |
+| --- | ---: | ---: |
+| 四層總 P50／P95 | 115.99–117.30／119.15–122.44 | 61.15–61.52／61.77–62.16 |
+| QKV＋bias | 8.02–8.10 | 6.43–6.69 |
+| Attention（含打包、同步及解包） | 84.77–85.70 | 23.16 |
+| Attention 派送到完成 | — | 20.80–20.81 |
+| 輸出投影（含主機工作） | 4.53–4.58 | 13.32–13.34 |
+| └ 投影的 Gufo NPU 送出到完成 | 2.58 | 11.57–11.59 |
+| FFN 上投影 | 7.50–7.52 | 7.08–7.10 |
+| GELU＋bias | 1.20–1.23 | 1.14–1.17 |
+| FFN 下投影＋殘差 | 7.76–7.80 | 7.80–7.85 |
+
+Cascade 的四層 attention 主機打包約 **0.88–0.90 ms**、輸入同步 **0.80 ms**、回讀 **0.16 ms**、解包 **0.49 ms**。停掉 BFP 投影後，用最後一層相同 QKV 連續派送，cascade 的派送到完成約 **3.43 ms／層**，而交替跑時四層合計約 **20.8 ms**。另一側的輸出投影 NPU 區間則比 CPU attention 組多約 **9 ms／四層**。這些量測包含提交、排程及等待，不能當成純硬體時間或直接算出上下文切換成本。
+
+**先測全八欄的 cascade／BFP warm switch。** 目前在兩套 NPU 工作交替時看到的額外等待，比 QKV 打包本身大；先保留相同核心、投影和八欄寬度做共用上下文對照。這一輪不改正式推論路徑；第 3 層（四層連跑輸出）對 FP32 參考的相對 L2 是 CPU **1.845%**、cascade **1.873%**，只供診斷。
+
+```sh
+cmake --build "$BENCH_BUILD" --target encoder_block
+sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_block" \
+  "$FOUR_LAYER_FIXTURE" 20 1 "$CASCADE_DESIGNS" 4
+```
+
+`FOUR_LAYER_FIXTURE` 由 `prepare_encoder_fixture.py --layers 4` 產生。逐階段資料與 Gufo BFP 記錄在本機 `air-cascade/cascade-stack4-{1,2}{,.bfp}.log`。

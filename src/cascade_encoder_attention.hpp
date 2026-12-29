@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <stdexcept>
@@ -35,7 +36,25 @@ class CascadeEncoderAttention {
     std::ranges::fill(pad, 0);
   }
 
-  void Run(const float* qkv, float* output) {
+  struct Timing { double pack_ms, sync_to_ms, dispatch_ms, sync_from_ms, unpack_ms; };
+  void Run(const float* qkv, float* output) { RunImpl<false>(qkv, output); }
+  Timing RunProfiled(const float* qkv, float* output) { return RunImpl<true>(qkv, output); }
+
+ private:
+  template <bool Profile>
+  Timing RunImpl(const float* qkv, float* output) {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point previous;
+    if constexpr (Profile) previous = Clock::now();
+    const auto mark = [&] {
+      if constexpr (Profile) {
+        const auto now = Clock::now();
+        const auto elapsed = std::chrono::duration<double, std::milli>(now - previous).count();
+        previous = now;
+        return elapsed;
+      }
+      return 0.0;
+    };
     const auto q = q_.as<std::uint16_t>(), k = k_.as<std::uint16_t>(), v = v_.as<std::uint16_t>();
     gufo::npu::host::ParallelFor(Rows, 32, [&](std::size_t first, std::size_t last) {
       for (auto row = first; row < last; ++row) {
@@ -48,24 +67,36 @@ class CascadeEncoderAttention {
         }
       }
     });
-    Dispatch();
+    const auto pack = mark();
+    Send();
+    const auto sync_to = mark();
+    Launch();
+    const auto dispatch = mark();
+    out_.FromDevice();
+    const auto sync_from = mark();
     const auto values = out_.as<std::uint16_t>();
     gufo::npu::host::ParallelFor(Elements, 16 * Width, [&](std::size_t first, std::size_t last) {
       for (auto i = first; i < last; ++i)
         output[i] = std::bit_cast<float>(static_cast<std::uint32_t>(values[i]) << 16);
     });
+    return {pack, sync_to, dispatch, sync_from, mark()};
   }
 
- private:
   static constexpr int Rows = 1500, Width = 1280;
   static constexpr auto Elements = std::size_t{Rows} * Width;
   static constexpr auto Bytes = std::size_t{1536} * Width * sizeof(std::uint16_t);
 
-  void Dispatch() {
+  void Send() {
     q_.ToDevice();
     k_.ToDevice();
     v_.ToDevice();
-    program_.Start(instructions_, {&q_, &k_, &v_, &out_}).Wait();
+  }
+
+  void Launch() { program_.Start(instructions_, {&q_, &k_, &v_, &out_}).Wait(); }
+
+  void Dispatch() {
+    Send();
+    Launch();
     out_.FromDevice();
   }
 

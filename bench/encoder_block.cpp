@@ -1,5 +1,6 @@
 #include <gufo/ext/experimental/npu.hpp>
 
+#include "cascade_encoder_attention.hpp"
 #include "q8_weights.hpp"
 
 #ifdef WHISPER_BENCH_FUSED
@@ -57,6 +58,8 @@ constexpr std::array<const char*, kPhaseCount> kNames = {
 struct Timing {
   double wall = 0, busy = 0, fused_dispatch = 0, fused_pack = 0, fused_unpack = 0;
   std::array<double, kPhaseCount> phase{};
+  double sync_to = 0, sync_from = 0;
+  double out_projection_busy = 0;
 };
 
 struct Layer {
@@ -137,14 +140,22 @@ void Report(const char* mode, const Samples& data) {
   };
   const auto phases = [&](const auto& source) {
     report(source, "wall", [](const Timing& t) { return t.wall; });
-    report(source, "attention", [](const Timing& t) { return t.phase[kAttention]; });
-    report(source, "out_projection", [](const Timing& t) { return t.phase[kOut]; });
+    for (std::size_t p = 0; p < kNames.size(); ++p)
+      report(source, kNames[p], [p](const Timing& t) { return t.phase[p]; });
+    if (source.front().out_projection_busy > 0)
+      report(source, "out_projection_npu_wait", [](const Timing& t) { return t.out_projection_busy; });
     if (source.front().busy > 0)
       report(source, "projection_npu_busy", [](const Timing& t) { return t.busy; });
     if (source.front().fused_dispatch > 0) {
       report(source, "fused_dispatch_wait", [](const Timing& t) { return t.fused_dispatch; });
       report(source, "fused_pack_to_device", [](const Timing& t) { return t.fused_pack; });
       report(source, "fused_from_device_unpack", [](const Timing& t) { return t.fused_unpack; });
+    }
+    if (source.front().sync_to > 0 || source.front().sync_from > 0) {
+      report(source, "pack", [](const Timing& t) { return t.fused_pack - t.sync_to; });
+      report(source, "sync_to_device", [](const Timing& t) { return t.sync_to; });
+      report(source, "sync_from_device", [](const Timing& t) { return t.sync_from; });
+      report(source, "unpack", [](const Timing& t) { return t.fused_unpack - t.sync_from; });
     }
     std::cout << '\n';
   };
@@ -162,6 +173,7 @@ bool Verify(const char* mode, std::string_view output, const std::vector<float>&
   double error2 = 0, ref2 = 0, got2 = 0, dot = 0;
   for (std::size_t i = 0; i < kElements; ++i) {
     const double expected = reference[i], actual = result[i], diff = actual - expected;
+    if (!std::isfinite(actual)) throw std::runtime_error("encoder produced a non-finite output");
     error2 += diff * diff; ref2 += expected * expected;
     got2 += actual * actual; dot += actual * expected;
   }
@@ -181,8 +193,8 @@ int main(int argc, char** argv) {
     static_assert(kRows == whisper_bench::kRows && kDim == whisper_bench::kWidth &&
                   kHeads == whisper_bench::kHeads);
 #else
-    if (argc < 2 || argc > 4)
-      throw std::runtime_error("usage: encoder_block FIXTURE_DIR [ITERATIONS [POOL_SHARES]]");
+    if (argc < 2 || argc > 6)
+      throw std::runtime_error("usage: encoder_block FIXTURE_DIR [ITERATIONS [POOL_SHARES [CASCADE_DESIGNS [LAYERS]]]]");
 #endif
     const auto positive = [](std::string_view s, const char* name) {
       unsigned value = 0;
@@ -263,6 +275,11 @@ int main(int argc, char** argv) {
         attention.data(), kDim, kRows, kHeads, kHeads, 64, 64, 1.0f / 8.0f};
     const auto cpu_attention = [&](Timing&) { host::Attention(args, all_keys); };
 #ifdef WHISPER_BENCH_FUSED
+    constexpr auto device_mode = "fused";
+#else
+    constexpr auto device_mode = "cascade";
+#endif
+#ifdef WHISPER_BENCH_FUSED
     const whisper_bench::FusedAttentionPlan plan(argv[4]);
     whisper_bench::FusedAttention fused(plan);
     const auto fused_attention = [&](Timing& timing) {
@@ -270,6 +287,19 @@ int main(int argc, char** argv) {
       timing.fused_dispatch = t.run_ms;
       timing.fused_pack = t.pack_to_ms;
       timing.fused_unpack = t.from_unpack_ms;
+    };
+    const bool compare_device = true;
+#else
+    std::optional<whisper_turbo::CascadeEncoderAttention> cascade;
+    if (argc > 4) cascade.emplace(device, argv[4]);
+    const bool compare_device = cascade.has_value();
+    const auto fused_attention = [&](Timing& timing) {
+      const auto t = cascade->RunProfiled(qkvbuf.data(), attention.data());
+      timing.fused_dispatch = t.dispatch_ms;
+      timing.fused_pack = t.pack_ms + t.sync_to_ms;
+      timing.fused_unpack = t.unpack_ms + t.sync_from_ms;
+      timing.sync_to = t.sync_to_ms;
+      timing.sync_from = t.sync_from_ms;
     };
 #endif
 
@@ -289,8 +319,12 @@ int main(int argc, char** argv) {
       mark(kQkv);
       run_attention(timing);
       mark(kAttention);
+      const double qkv_busy = gemm ? gemm->TakeBusyMs() : 0;
+      section = Clock::now();
       project(layer.out, attention.data(), state.data());
       mark(kOut);
+      if (gemm) timing.out_projection_busy = gemm->TakeBusyMs();
+      section = Clock::now();
       AddResidual(state.data(), layer.outb.data(), input);
       mark(kResidual);
       host::LayerNormRows(state.data(), norm.data(), kRows, kDim, layer.ln2w.data(), layer.ln2b.data(), 1e-5f);
@@ -305,7 +339,7 @@ int main(int argc, char** argv) {
       mark(kFc2);
       timing.wall = Millis(whole);
       if (gemm) {
-        timing.busy = gemm->TakeBusyMs();
+        timing.busy = qkv_busy + timing.out_projection_busy + gemm->TakeBusyMs();
         if (!(timing.busy > 0.0))
           throw std::runtime_error("NPU busy profiling reported no projection dispatch evidence");
       }
@@ -326,7 +360,7 @@ int main(int argc, char** argv) {
     std::cout << "setup_ms=" << Millis(setup) << '\n';
     std::vector<Timing> layer_pass(layer_count);
     bool verified = true;
-    const auto pass = [&](auto run_attention, const char* verify_mode = nullptr) {
+    const auto pass = [&](auto run_attention, const char* verify_mode = nullptr, bool diagnostic_only = false) {
       const auto start = Clock::now();
       Timing total;
       const float* input = x.data();
@@ -338,15 +372,18 @@ int main(int argc, char** argv) {
         total.fused_dispatch += t.fused_dispatch;
         total.fused_pack += t.fused_pack;
         total.fused_unpack += t.fused_unpack;
+        total.sync_to += t.sync_to;
+        total.sync_from += t.sync_from;
+        total.out_projection_busy += t.out_projection_busy;
         for (std::size_t p = 0; p < kNames.size(); ++p) total.phase[p] += t.phase[p];
-        if (verify_mode && !Verify(verify_mode, "layer=" + std::to_string(i), layer.reference, result))
+        if (verify_mode && !Verify(verify_mode, "layer=" + std::to_string(i), layer.reference, result) && !diagnostic_only)
           verified = false;
         input = result.data();
       }
       if (complete_encoder) {
         host::LayerNormRows(result.data(), norm.data(), kRows, kDim,
                             encoder_norm_w.data(), encoder_norm_b.data(), 1e-5f);
-        if (verify_mode && !verify_output(verify_mode)) verified = false;
+        if (verify_mode && !verify_output(verify_mode) && !diagnostic_only) verified = false;
       }
       total.wall = Millis(start);
       return total;
@@ -354,8 +391,14 @@ int main(int argc, char** argv) {
     pass(cpu_attention, "cpu");
 #ifdef WHISPER_BENCH_FUSED
     fused.PoisonOutput();
-    pass(fused_attention, "fused");
+    pass(fused_attention, device_mode);
     fused.VerifyWrites();
+#else
+    if (compare_device) {
+      const auto timing = pass(fused_attention, device_mode, true);
+      if (!(timing.fused_dispatch > 0))
+        throw std::runtime_error("cascade profile reported no attention dispatch");
+    }
 #endif
     if (!verified)
       throw std::runtime_error("at least one layer failed FP32 validation; timing skipped");
@@ -365,41 +408,46 @@ int main(int argc, char** argv) {
       const auto timing = pass(run_attention);
       samples.Add(timing, layer_pass);
     };
-#ifdef WHISPER_BENCH_FUSED
-    PrintTiming("warmup_fused_attention_stack", pass(fused_attention), 1);
-    Samples fused_samples(layer_count, iterations);
-    for (int i = 0; i < iterations; ++i) {
-      if (i % 2 == 0) {
-        record(cpu_samples, cpu_attention);
-        record(fused_samples, fused_attention);
-      } else {
-        record(fused_samples, fused_attention);
-        record(cpu_samples, cpu_attention);
+    if (compare_device) {
+      Samples fused_samples(layer_count, iterations);
+      pass(fused_attention);
+      for (int i = 0; i < iterations; ++i) {
+        if (i % 2 == 0) {
+          record(cpu_samples, cpu_attention);
+          record(fused_samples, fused_attention);
+        } else {
+          record(fused_samples, fused_attention);
+          record(cpu_samples, cpu_attention);
+        }
       }
-    }
-    if (!verify_output(iterations % 2 == 0 ? "cpu" : "fused"))
-      throw std::runtime_error("timed output failed FP32 validation");
-    Report("cpu", cpu_samples);
-    Report("fused", fused_samples);
+      const bool last_cpu = iterations % 2 == 0;
+      if (!verify_output(last_cpu ? "cpu" : device_mode) &&
+          (last_cpu || std::string_view(device_mode) == "fused"))
+        throw std::runtime_error("timed output failed FP32 validation");
+      Report("cpu", cpu_samples);
+      Report(device_mode, fused_samples);
 
-    // Reuse the fused stack's last-layer QKV, buffers, and contexts, but stop dispatching GEMMs.
-    // This is a scheduling comparison, not a direct measurement of switch overhead.
-    if (iterations % 2 == 0) pass(fused_attention);
-    fused.Run(qkvbuf.data(), attention.data());
-    std::vector<double> hot_dispatch;
-    hot_dispatch.reserve(iterations);
-    for (int i = 0; i < iterations; ++i)
-      hot_dispatch.push_back(fused.Run(qkvbuf.data(), attention.data()).run_ms);
-    const auto hot_p50 = Percentile(hot_dispatch, 0.50);
-    const auto hot_p95 = Percentile(hot_dispatch, 0.95);
-    std::cout << "fused_without_gemm_dispatch_wait_p50_ms=" << hot_p50
-              << " fused_without_gemm_dispatch_wait_p95_ms=" << hot_p95 << '\n';
-#else
-    for (int i = 0; i < iterations; ++i) record(cpu_samples, cpu_attention);
-    if (!verify_output("cpu"))
-      throw std::runtime_error("timed output failed FP32 validation");
-    Report("cpu", cpu_samples);
-#endif
+      // Reuse the last-layer buffers and QKV, but stop dispatching GEMMs.
+      // This is a scheduling comparison, not a direct switch measurement.
+      if (last_cpu) pass(fused_attention);
+      Timing hot;
+      fused_attention(hot);
+      std::vector<double> hot_dispatch;
+      hot_dispatch.reserve(iterations);
+      for (int i = 0; i < iterations; ++i) {
+        fused_attention(hot);
+        hot_dispatch.push_back(hot.fused_dispatch);
+      }
+      const auto hot_p50 = Percentile(hot_dispatch, 0.50);
+      const auto hot_p95 = Percentile(hot_dispatch, 0.95);
+      std::cout << device_mode << "_without_gemm_dispatch_wait_p50_ms=" << hot_p50
+                << ' ' << device_mode << "_without_gemm_dispatch_wait_p95_ms=" << hot_p95 << '\n';
+    } else {
+      for (int i = 0; i < iterations; ++i) record(cpu_samples, cpu_attention);
+      if (!verify_output("cpu"))
+        throw std::runtime_error("timed output failed FP32 validation");
+      Report("cpu", cpu_samples);
+    }
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "encoder_block: " << e.what() << '\n';
