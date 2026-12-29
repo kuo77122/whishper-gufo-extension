@@ -13,7 +13,37 @@
    BfpGemm(BfpGemm&&) noexcept;
 --- a/src/platform/npu/bfp_gemm.cpp
 +++ b/src/platform/npu/bfp_gemm.cpp
-@@ -908,6 +908,12 @@
+@@ -858,20 +858,23 @@
+       Pack(md, *lane, d, calls, resolved);
+       Instructions& ins = lane->ins[&md - modes];
+       Stream(md, ins, scalars);
+       const double t_pack = us(t);
+-      t = Clock::now();
+       if (profile)
+         Begin();
+-      md.program.Start(ins, {&lane->a, &arena, &lane->c}).Wait();
++      t = Clock::now();
++      auto run = md.program.Start(ins, {&lane->a, &arena, &lane->c});
++      const double t_submit = profile ? us(t) : 0.0;
++      run.Wait();
++      const double t_npu = us(t);
+       if (profile)
+         End();
+-      const double t_npu = us(t);
+       t = Clock::now();
+       Unpack(md, *lane, d, calls, resolved);
+-      if (profile)
++      if (profile) {
+         std::fprintf(stderr,
+-                     "bfpgemm: %zu jobs, pack %.1f npu %.1f unpack %.1f us\n",
+-                     d.jobs.size(), t_pack, t_npu, us(t));
++                     "bfpgemm: %zu jobs, pack %.1f npu %.1f unpack %.1f us submit %.1f wait %.1f us\n",
++                     d.jobs.size(), t_pack, t_npu, us(t), t_submit, t_npu - t_submit);
++      }
+     }
+   }
+ };
+@@ -908,6 +911,12 @@
    return g;
  }
  

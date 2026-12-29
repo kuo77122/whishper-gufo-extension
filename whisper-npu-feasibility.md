@@ -995,3 +995,15 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_block_w
 3. **STEEL 只借排程，不整套移植。** 若獨立 cascade 的瓶頸是搬運或等待，先試 K/V 廣播、雙緩衝及搬運與運算重疊，維持 1,500-key 非因果 attention 與現有精度；用固定真實 QKV 對照原核心，再接四層。若瓶頸仍在 BFP 和 cascade 交替派送，這項延後。
 
 以現有 `cascade + CPU decoder` 為基準，不把整個 decoder 搬回 NPU 當近期目標。最終量單跑與 iGPU LLM 共跑的 ASR P50／P95，並同時記錄 LLM 首字時間與生成速率。
+
+#### Gufo BFP 輸出投影：差額只出現在 cascade 後第一次等待
+
+第 0 層 JFK 的 attention 與 `O` 投影輸出逐值相同。使用同一份已保存的 attention 張量和權重，兩輪各 24 次。P50／P95（ms）：
+
+| O 投影前置狀態 | 提交，第 1／2 輪 | 等待，第 1／2 輪 |
+| --- | --- | --- |
+| 連續 BFP | 0.009／0.016、0.006／0.018 | 0.473／0.485、0.472／0.482 |
+| Cascade 後首次 | 0.010／0.017、0.008／0.033 | 2.889／2.949、2.892／2.932 |
+| Cascade 後第二次 | 0.006／0.027、0.007／0.018 | 0.475／0.501、0.475／0.487 |
+
+多出的約 **2.42 ms** 已定位到主機 `Wait()` 區間，不在 `Start()` 提交、打包或解包。這不能區分韌體排程與硬體重新啟用，不把這段全算成切換成本。用 `encoder_block_warm FIXTURE 24 1 WARM_BUNDLE 1 projection` 重跑；此模式不提交任何切換交易。紀錄：本機 `cascade-warm/o-projection-{1,2}.{out,err}`。

@@ -200,9 +200,10 @@ int main(int argc, char** argv) {
     const std::string_view mode = argc == 7 ? argv[6] : "";
     const bool native_replay = mode == "native-replay";
     const bool fixed_qkv = native_replay || mode == "first" || mode == "roundtrip" || mode == "after-bfp";
-    if (argc < 6 || argc > 7 || (argc == 7 && mode != "split" && !fixed_qkv))
+    const bool projection_probe = mode == "projection";
+    if (argc < 6 || argc > 7 || (argc == 7 && mode != "split" && !fixed_qkv && !projection_probe))
       throw std::runtime_error("usage: encoder_block_warm FIXTURE ITERATIONS POOL_SHARES WARM_BUNDLE LAYERS "
-                               "[split|first|roundtrip|after-bfp|native-replay]");
+                               "[split|first|roundtrip|after-bfp|native-replay|projection]");
     const std::filesystem::path bundle(argv[4]);
     const bool warm_context = argc == 6;
 #else
@@ -225,8 +226,8 @@ int main(int argc, char** argv) {
     if (layer_count > kMaxLayers)
       throw std::runtime_error("Whisper Turbo has at most 32 encoder layers");
 #ifdef WHISPER_BENCH_WARM_CASCADE
-    if (fixed_qkv && layer_count != 1)
-      throw std::runtime_error("fixed QKV probes require one layer");
+    if ((fixed_qkv || projection_probe) && layer_count != 1)
+      throw std::runtime_error("fixed QKV and projection probes require one layer");
 #endif
     if (pools > hardware)
       throw std::runtime_error("pool shares exceed the number of hardware threads");
@@ -343,6 +344,32 @@ int main(int argc, char** argv) {
       to_attn = program.LoadInstructions(bundle / "switch/to_attn.txn");
       if (warm_context || mode == "roundtrip")
         to_mm = program.LoadInstructions(bundle / "switch/to_mm.txn");
+    }
+    if (projection_probe) {
+      const auto& l = layers.front();
+      host::LayerNormRows(x.data(), norm.data(), kRows, kDim, l.ln1w.data(), l.ln1b.data(), 1e-5f);
+      project(l.qkv, norm.data(), qkvbuf.data());
+      AddBias(qkvbuf.data(), l.qkvb.data(), 3 * kDim);
+      cascade->Run(qkvbuf.data(), attention.data());
+      project(l.out, attention.data(), result.data());
+      const auto trial = [&](const char* name, int round, int position) {
+        std::cerr << "projection_probe=" << name << " round=" << round << " position=" << position << '\n';
+        const auto start = Clock::now();
+        project(l.out, attention.data(), state.data());
+        std::cout << "projection_probe=" << name << " round=" << round << " position=" << position
+                  << " wall_ms=" << Millis(start) << '\n';
+        if (state != result) throw std::runtime_error("fixed attention output projection changed");
+      };
+      for (int i = 0; i < iterations; ++i) {
+        if (!(i % 2)) trial("continuous", i, 1);
+        cascade->Run(qkvbuf.data(), hidden.data());
+        trial("after_cascade", i, 1);
+        trial("after_cascade", i, 2);
+        if (!std::equal(attention.begin(), attention.end(), hidden.begin()))
+          throw std::runtime_error("fixed cascade attention changed");
+        if (i % 2) trial("continuous", i, 1);
+      }
+      return 0;
     }
     if (fixed_qkv) {
       // Same nonuniform input for all epochs, independent of any BFP dispatch.
