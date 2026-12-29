@@ -218,12 +218,31 @@ def smoke(args, mode, audio):
     return reference
 
 
+IDLE_SPREAD_BYTES = 1024 * 1024
+MEMORY_SAMPLE_S = 0.025
+IDLE_SAMPLES = 5
+IDLE_TIMEOUT_S = 3
+
+
+def sample_idle(used, observations):
+    # Take the first stable window. The preceding server can leave memory
+    # counters in motion briefly after process exit.
+    deadline = time.monotonic() + IDLE_TIMEOUT_S
+    while time.monotonic() < deadline:
+        observations.append(used())
+        window = observations[-IDLE_SAMPLES:]
+        if len(window) == IDLE_SAMPLES and max(window) - min(window) <= IDLE_SPREAD_BYTES:
+            return window
+        time.sleep(MEMORY_SAMPLE_S)
+    raise ValueError(f"device memory did not settle before launch; idle samples: {observations}")
+
+
 def memory_summary(idle_samples, work_samples):
     if (len(idle_samples) < 2 or not work_samples or
             any(not isinstance(x, int) or isinstance(x, bool) or x < 0
                 for x in [*idle_samples, *work_samples])):
         raise ValueError("device memory requires nonnegative integer idle and workload samples")
-    if max(idle_samples) - min(idle_samples) > 1024 * 1024:
+    if max(idle_samples) - min(idle_samples) > IDLE_SPREAD_BYTES:
         raise ValueError("device idle memory is unstable by more than 1 MiB")
     idle = statistics.median_low(idle_samples)
     peak = max(work_samples)
@@ -252,6 +271,8 @@ def measure(args, mode, audio):
             lambda: evict(files), upload, mode, reference)
         load.append(elapsed)
         cache_evidence.append(cache)
+        (args.out / f"{mode}-cold-{iteration}.json").write_text(
+            json.dumps({"ready_s": elapsed, "files": cache}, indent=2) + "\n")
     if "stone" not in reference[0].lower():
         raise ValueError("the Gufo English fixture transcript lost its reference phrase")
 
@@ -260,8 +281,7 @@ def measure(args, mode, audio):
         single = [check(request(args.port, upload), mode, reference)[1:] for _ in range(5)]
 
     used = device_memory() if mode == "gpu" else None
-    idle_samples, work_samples, sample_times = [], [], []
-    sample_interval = 0.025
+    idle_observations, work_samples, sample_times = [], [], []
     stop = threading.Event()
 
     def record():
@@ -269,17 +289,14 @@ def measure(args, mode, audio):
         sample_times.append(time.monotonic() - origin)
 
     def sample():
-        while not stop.wait(sample_interval):
+        while not stop.wait(MEMORY_SAMPLE_S):
             record()
 
-    if used:
-        for index in range(5):
-            idle_samples.append(used())
-            if index != 4:
-                time.sleep(sample_interval)
-        # Validate stability before launching the measured process.
-        if max(idle_samples) - min(idle_samples) > 1024 * 1024:
-            raise ValueError("device idle memory is unstable by more than 1 MiB")
+    try:
+        idle_samples = sample_idle(used, idle_observations) if used else []
+    except ValueError:
+        (args.out / f"{mode}-idle-failed.json").write_text(json.dumps(idle_observations) + "\n")
+        raise
     origin = time.monotonic()
     if used:
         work_samples.append(idle_samples[-1])
@@ -317,9 +334,9 @@ def measure(args, mode, audio):
             "single": single, "concurrent": concurrent, "peak_resident_bytes": resident_peak,
             "peak_device_memory_bytes": device_increment, "idle_device_memory_bytes": device_idle,
             "memory_workload": {"audio_s": 10, "warmups": 1, "request_wall_s": request_times},
-            "device_memory": {"idle_samples_bytes": idle_samples, "work_samples_bytes": work_samples,
-                              "sample_time_s": sample_times, "raw_peak_bytes": device_peak,
-                              "sample_interval_s": sample_interval if used else None},
+            "device_memory": {"idle_observations_bytes": idle_observations, "idle_samples_bytes": idle_samples,
+                              "work_samples_bytes": work_samples, "sample_time_s": sample_times,
+                              "raw_peak_bytes": device_peak, "sample_interval_s": MEMORY_SAMPLE_S if used else None},
             "text": reference[0], "segments": reference[1], "invalid_status": invalid,
             "cancellation_log": cancelled}
 
@@ -354,7 +371,8 @@ def registry(args, raw, audio):
             runs[mode]["notes"].append(
                 f"HIP idle device-global baseline: {measured['idle_device_memory_bytes']} bytes; "
                 f"observed device-global peak: {measured['device_memory']['raw_peak_bytes']} bytes. "
-                "Sampling uses 25 ms to capture peaks during short ASR requests.")
+                "The baseline is the median of the first five consecutive 25 ms samples "
+                "spanning no more than 1 MiB. Fine sampling captures peaks during short ASR requests.")
         median = statistics.median(seconds for seconds, _ in measured["single"])
         timings = [dict((key, float(value) / 1000) for key, value in re.findall(r"(\w+);dur=([\d.]+)", header))
                    for _, header in measured["single"]]

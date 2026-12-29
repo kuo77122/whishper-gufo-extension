@@ -23,6 +23,20 @@ class MemoryTests(unittest.TestCase):
                 bench.memory_summary(idle, work)
 
 
+    def test_baseline_waits_for_first_stable_window(self):
+        samples = [10_000_000, 13_000_000, 9_000_000, 100, 102, 101, 103, 100]
+        observations = []
+        with mock.patch.object(bench.time, 'sleep'):
+            self.assertEqual(bench.sample_idle(mock.Mock(side_effect=samples), observations), samples[-5:])
+        self.assertEqual(observations, samples)
+
+    def test_baseline_timeout_rejects_unstable_samples(self):
+        with mock.patch.object(bench.time, 'sleep'), \
+             mock.patch.object(bench.time, 'monotonic', side_effect=[0, 0, 1, 2, 3]):
+            with self.assertRaisesRegex(ValueError, 'did not settle'):
+                bench.sample_idle(mock.Mock(side_effect=[0, 2_000_000, 0]), [])
+
+
 class ColdTests(unittest.TestCase):
     def test_eviction_precedes_timer_and_request_follows_ready(self):
         events = []
