@@ -4,17 +4,21 @@
 
 Evaluate the complete test split for each listed locale, using the first recording per sentence ID as in the Cohere Transcribe Gufo extension. The [pinned FLEURS revision](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd) supplies both the audio and the human reference text. All three backends receive the known language and return `verbose_json` with timestamps, using full 1,500-position encoder windows. The evaluator checks encoder and decoder provenance on each Gufo request and checks the reported language on each whisper.cpp request.
 
-Scores pool edit counts and reference units across a locale. The scorer lowercases NFC text and ignores punctuation, whitespace for CER, and parenthesized asides. Use English WER and character error rate (CER) for Mandarin and Japanese: splitting on spaces is not a useful word segmenter for the latter two. For Mandarin, also report CER after both sides are mapped to simplified Chinese using OpenCC `t2s`. These are monolingual read-speech tests, not a code-switching or timestamp accuracy benchmark. The primary whisper.cpp reference is Vulkan Q8_0. The Q5_0 run used the same build and decoding settings and is shown for context. FastFlowLM was not evaluated on these splits.
+Scores pool edit counts and reference units across a locale. The scorer lowercases NFC text and ignores punctuation, whitespace for CER, and parenthesized asides. These are monolingual read-speech tests, not a code-switching or timestamp accuracy benchmark. The whisper.cpp accuracy reference is Vulkan Q8_0. FastFlowLM was not evaluated on these splits.
 
-| Locale | Clips per configuration | Metric | Gufo NPU + CPU | Gufo HIP | Vulkan Q8_0 | Vulkan Q5_0 |
-| --- | ---: | --- | ---: | ---: | ---: | ---: |
-| English (`en_us`) | 350 | WER | 6.742% | 6.794% | 7.514% | 7.488% |
-| English (`en_us`) | 350 | CER | 3.836% | 3.868% | 3.878% | 3.788% |
-| Mandarin (`cmn_hans_cn`) | 349 | CER | 7.899% | 7.859% | 8.059% | 8.003% |
-| Mandarin (`cmn_hans_cn`) | 349 | CER after OpenCC `t2s` | 7.843% | 7.803% | 8.011% | 8.003% |
-| Japanese (`ja_jp`) | 321 | CER | 6.725% | 6.774% | 6.774% | 6.750% |
+| Language | Sentences | NPU + CPU WER / CER | HIP WER / CER | Vulkan Q8_0 WER / CER | Agreement with Q8_0 (NPU / HIP) | HTTP P50 (NPU / HIP / Q8_0) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| English (`en_us`) | 350 | 6.74% / 3.84% | 6.79% / 3.87% | 7.51% / 3.88% | 320 / 320 | 602 ms / 208 ms / 407 ms |
+| Mandarin (`cmn_hans_cn`) | 349 | 87.55% / 7.90% | 87.85% / 7.86% | 68.00% / 8.06% | 295 / 291 | 653 ms / 238 ms / 436 ms |
+| German (`de_de`) | 347 | 6.87% / 3.43% | 6.83% / 3.43% | 12.88% / 3.95% | 291 / 291 | 656 ms / 237 ms / 430 ms |
+| French (`fr_fr`) | 332 | 8.08% / 3.93% | 8.10% / 3.97% | 10.87% / 3.79% | 266 / 268 | 650 ms / 234 ms / 429 ms |
+| Latin American Spanish (`es_419`) | 348 | 4.70% / 2.62% | 4.72% / 2.62% | 8.29% / 2.66% | 323 / 325 | 648 ms / 235 ms / 429 ms |
+| Japanese (`ja_jp`) | 321 | 80.75% / 6.73% | 81.13% / 6.77% | 78.30% / 6.77% | 266 / 262 | 667 ms / 245 ms / 444 ms |
+| Korean (`ko_kr`) | 270 | 13.47% / 3.06% | 13.55% / 3.03% | 15.69% / 3.41% | 239 / 240 | 649 ms / 239 ms / 434 ms |
 
-All four configurations completed the same 1,020 clips. Compared with Q8_0, Gufo's English WER is 0.72–0.77 percentage points lower, and its Mandarin CER is 0.17–0.21 percentage points lower after script normalization. Japanese CER differs by less than 0.05 percentage points across all four. Q8_0 did not improve the aggregate scores over Q5_0 on these splits; these results do not isolate precision effects or imply the same ranking on other data.
+All three configurations completed the same 2,317 recordings. CER in this table preserves combining marks. Agreement counts transcripts that match Q8_0 after CER normalization. The latency column gives client HTTP wall time, not process CPU time; use the separate controlled speed runs below for latency comparisons. English, Mandarin, and Japanese results reuse the earlier full-split checkpoints.
+
+After simplified-script normalization, Mandarin CER was 7.843% (NPU + CPU), 7.803% (HIP), and 8.011% (Vulkan Q8_0). Prefer CER over whitespace-delimited WER for Mandarin, Japanese, and Korean. French WER favors both Gufo backends, while French CER favors Vulkan Q8_0. These results do not establish accuracy on every recording or untested language.
 
 ### Reproduce the accuracy measurements
 
@@ -29,7 +33,7 @@ case "$BACKEND" in
   vulkan) set -- --whisper-cpp ;;
   *) exit 2 ;;
 esac
-for locale in en_us cmn_hans_cn ja_jp; do
+for locale in en_us cmn_hans_cn de_de fr_fr es_419 ja_jp ko_kr; do
   corpus="$FLEURS_DIR/$locale"
   predictions="$BENCH_OUT/$BACKEND-$locale.json"
   python3 bench/fleurs.py run --locale "$locale" --tsv "$corpus/test.tsv" \

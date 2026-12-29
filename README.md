@@ -21,13 +21,19 @@ Whisper large-v3-turbo on Ryzen AI MAX+ 395 (Strix Halo, `gfx1151`), Linux, Gufo
 | whisper.cpp Vulkan Q8_0 | 408.7 ms | 411.1 ms |
 | FastFlowLM 1.0.16 | 1,169.1 ms | 1,173.1 ms |
 
-**FLEURS accuracy:** One recording per sentence. Here is the first completed locale from the all-language run. Transcript agreement compares each Gufo output with Q8_0 after character normalization.
+**FLEURS accuracy:** All three backends transcribed the same 2,317 recordings, one per sentence, across seven full test splits. Lower error rates are better.
 
-| Language | Sentences | NPU + CPU CER | HIP CER | Vulkan Q8_0 CER | Agreement with Q8_0 (NPU / HIP) | Median per sentence (NPU / HIP / Q8_0) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Afrikaans | 233 | 14.87% | 14.89% | 15.41% | 93 / 93 | 656 / 235 / 437 ms |
+| Language | Sentences | Metric | Gufo NPU + CPU | Gufo HIP | Vulkan Q8_0 |
+| --- | ---: | --- | ---: | ---: | ---: |
+| English | 350 | WER | 6.74% | 6.79% | 7.51% |
+| Mandarin | 349 | CER | 7.90% | 7.86% | 8.06% |
+| German | 347 | WER | 6.87% | 6.83% | 12.88% |
+| French | 332 | WER | 8.08% | 8.10% | 10.87% |
+| Latin American Spanish | 348 | WER | 4.70% | 4.72% | 8.29% |
+| Japanese | 321 | CER | 6.73% | 6.77% | 6.77% |
+| Korean | 270 | CER | 3.06% | 3.03% | 3.41% |
 
-The [102-locale report](docs/BENCHMARKS.md#run-all-102-fleurs-locales) shows the same comparison plus WER, and marks unfinished locales as pending. See [earlier results](docs/BENCHMARKS.md#accuracy-fleurs) for the completed English, Mandarin, and Japanese comparison. The timer measures HTTP wall time. These runs did not collect CPU time per sentence.
+See the [full benchmark table](docs/BENCHMARKS.md#accuracy-fleurs) for both error rates, transcript agreement, and median HTTP time per sentence. French character error rate slightly favors Vulkan Q8_0 even though French word error rate favors Gufo.
 
 ## Install
 
