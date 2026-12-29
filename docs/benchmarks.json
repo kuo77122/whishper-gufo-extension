@@ -48,13 +48,15 @@
       "extension": {
         "name": "whisper_turbo",
         "version": "0.1.0",
-        "revision": "3eefb8aea90c2302d1011dd5cac4ef6059da54a8"
+        "revision": "f2da6662dd5ec64b6003fd681ab0abb3c6af75b5"
       },
       "notes": [
         "Installed SDK module. 10 s Gufo clear English fixture; SHA-256 41ff28fbea935f45dae8a760100609bf39a64dccbedc742edb4f0711d516ef5a.",
-        "Five warm single requests, three serialized or concurrent bursts per level. Three starts with the OS page cache retained.",
-        "Peak host RSS high-water mark and, for HIP, peak device-global used bytes sampled every 25 ms over three warm requests.",
-        "Idle device-global used bytes before starting Gufo: 76366254080. The peak includes other processes and is not the module's own footprint."
+        "Five warm single requests; each concurrency level uses a fresh server, one discarded warm-up burst, then three measured bursts.",
+        "Three starts after targeted Linux model-file page-cache eviction, verified with mincore; load ends at HTTP readiness and is validated by a subsequent reference transcription.",
+        "Peak host RSS is the server high-water mark. The memory server runs startup, one warmup and three sequential 10 s fixture requests.",
+        "HIP device memory is peak device-global usage minus the stable prelaunch idle baseline, sampled every 25 ms including startup; it includes changes from other GPU processes and can miss shorter peaks. NPU device memory is unsupported.",
+        "HIP idle device-global baseline: 5373067264 bytes; observed device-global peak: 7780904960 bytes. The baseline is the median of the first five consecutive 25 ms samples spanning no more than 1 MiB. Fine sampling captures peaks during short ASR requests."
       ]
     },
     "npu": {
@@ -77,12 +79,14 @@
       "extension": {
         "name": "whisper_turbo",
         "version": "0.1.0",
-        "revision": "3eefb8aea90c2302d1011dd5cac4ef6059da54a8"
+        "revision": "f2da6662dd5ec64b6003fd681ab0abb3c6af75b5"
       },
       "notes": [
         "Installed SDK module. 10 s Gufo clear English fixture; SHA-256 41ff28fbea935f45dae8a760100609bf39a64dccbedc742edb4f0711d516ef5a.",
-        "Five warm single requests, three serialized or concurrent bursts per level. Three starts with the OS page cache retained.",
-        "Peak host RSS high-water mark and, for HIP, peak device-global used bytes sampled every 25 ms over three warm requests."
+        "Five warm single requests; each concurrency level uses a fresh server, one discarded warm-up burst, then three measured bursts.",
+        "Three starts after targeted Linux model-file page-cache eviction, verified with mincore; load ends at HTTP readiness and is validated by a subsequent reference transcription.",
+        "Peak host RSS is the server high-water mark. The memory server runs startup, one warmup and three sequential 10 s fixture requests.",
+        "HIP device memory is peak device-global usage minus the stable prelaunch idle baseline, sampled every 25 ms including startup; it includes changes from other GPU processes and can miss shorter peaks. NPU device memory is unsupported."
       ]
     }
   },
@@ -115,19 +119,19 @@
           "status": "measured",
           "metrics": {
             "request_median_s": {
-              "value": 0.20198759199411143
+              "value": 0.20486199199513067
             },
             "rtf": {
-              "value": 0.020198759199411144
+              "value": 0.020486199199513066
             },
             "realtime_speed_x": {
-              "value": 49.507991561637766
+              "value": 48.813349429100974
             },
             "audio_encode_s": {
-              "value": 0.150638684
+              "value": 0.15099089
             },
             "text_generation_s": {
-              "value": 0.0503533
+              "value": 0.0521984
             }
           }
         },
@@ -141,19 +145,19 @@
           "status": "measured",
           "metrics": {
             "request_median_s": {
-              "value": 0.5927954759972636
+              "value": 0.6003794140124228
             },
             "rtf": {
-              "value": 0.059279547599726354
+              "value": 0.06003794140124228
             },
             "realtime_speed_x": {
-              "value": 16.869224555361082
+              "value": 16.65613404891508
             },
             "audio_encode_s": {
-              "value": 0.497107986
+              "value": 0.497497619
             },
             "text_generation_s": {
-              "value": 0.09631100000000001
+              "value": 0.10193200000000001
             }
           }
         }
@@ -185,13 +189,13 @@
           "status": "measured",
           "metrics": {
             "request_median_s": {
-              "value": 0.20267864600464236
+              "value": 0.20496657899639104
             },
             "request_realtime_speed_x": {
-              "value": 49.33918889398417
+              "value": 48.788441749696545
             },
             "realtime_speed_x": {
-              "value": 49.23148616517158
+              "value": 48.69194328402416
             }
           }
         },
@@ -205,13 +209,13 @@
           "status": "measured",
           "metrics": {
             "request_median_s": {
-              "value": 0.30264181199891027
+              "value": 0.30729874299868243
             },
             "request_realtime_speed_x": {
-              "value": 33.04236098096058
+              "value": 32.54162351078304
             },
             "realtime_speed_x": {
-              "value": 49.57189943147577
+              "value": 48.832852820442895
             }
           }
         },
@@ -225,13 +229,13 @@
           "status": "measured",
           "metrics": {
             "request_median_s": {
-              "value": 0.5033113925019279
+              "value": 0.5128819954989012
             },
             "request_realtime_speed_x": {
-              "value": 19.868415754093416
+              "value": 19.497662401411834
             },
             "realtime_speed_x": {
-              "value": 49.63221831420764
+              "value": 48.77296748936788
             }
           }
         },
@@ -245,13 +249,13 @@
           "status": "measured",
           "metrics": {
             "request_median_s": {
-              "value": 0.9084777730022324
+              "value": 0.9227081100034411
             },
             "request_realtime_speed_x": {
-              "value": 11.007423953756353
+              "value": 10.83766349464806
             },
             "realtime_speed_x": {
-              "value": 49.492225357915636
+              "value": 48.77385351959661
             }
           }
         },
@@ -265,13 +269,13 @@
           "status": "measured",
           "metrics": {
             "request_median_s": {
-              "value": 0.5932439919997705
+              "value": 0.5970219610026106
             },
             "request_realtime_speed_x": {
-              "value": 16.856470752094644
+              "value": 16.749802608946695
             },
             "realtime_speed_x": {
-              "value": 16.842706466393853
+              "value": 16.736915742023314
             }
           }
         },
@@ -285,13 +289,13 @@
           "status": "measured",
           "metrics": {
             "request_median_s": {
-              "value": 0.8912415329978103
+              "value": 0.8965515070012771
             },
             "request_realtime_speed_x": {
-              "value": 11.220302947915433
+              "value": 11.15384885520666
             },
             "realtime_speed_x": {
-              "value": 16.821901797885698
+              "value": 16.72445895432332
             }
           }
         },
@@ -305,13 +309,13 @@
           "status": "measured",
           "metrics": {
             "request_median_s": {
-              "value": 1.4837206570009585
+              "value": 1.4990200425090734
             },
             "request_realtime_speed_x": {
-              "value": 6.739813153382241
+              "value": 6.671024880535892
             },
             "realtime_speed_x": {
-              "value": 16.852658362325347
+              "value": 16.685810651813572
             }
           }
         },
@@ -325,13 +329,13 @@
           "status": "measured",
           "metrics": {
             "request_median_s": {
-              "value": 2.669757023497368
+              "value": 2.7006453954963945
             },
             "request_realtime_speed_x": {
-              "value": 3.745659216170935
+              "value": 3.7028185990934
             },
             "realtime_speed_x": {
-              "value": 16.860364942564537
+              "value": 16.667495919750134
             }
           }
         }
@@ -339,7 +343,7 @@
     },
     {
       "id": "loading",
-      "title": "Model loading with page cache retained",
+      "title": "Cold model loading to HTTP readiness",
       "axes": [
         "model_variant",
         "device"
@@ -359,7 +363,7 @@
           "status": "measured",
           "metrics": {
             "load_ready_s": {
-              "value": 2.0973034420021577
+              "value": 2.7636672130029183
             }
           }
         },
@@ -373,7 +377,7 @@
           "status": "measured",
           "metrics": {
             "load_ready_s": {
-              "value": 1.9593670000031125
+              "value": 2.308094339008676
             }
           }
         }
@@ -402,10 +406,10 @@
           "status": "measured",
           "metrics": {
             "peak_resident_bytes": {
-              "value": 536322048
+              "value": 593670144
             },
             "peak_device_memory_bytes": {
-              "value": 78369419264
+              "value": 2407837696
             }
           }
         },
@@ -419,7 +423,7 @@
           "status": "measured",
           "metrics": {
             "peak_resident_bytes": {
-              "value": 2101751808
+              "value": 2150076416
             },
             "peak_device_memory_bytes": {
               "value": null,

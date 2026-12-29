@@ -10,7 +10,7 @@ Run OpenAI Whisper large-v3-turbo with the Gufo CLI or its OpenAI-compatible tra
 
 ## Results
 
-Whisper large-v3-turbo on Ryzen AI MAX+ 395 (Strix Halo, `gfx1151`), Linux, Gufo v0.45.0. The whisper.cpp reference is v1.8.4 Vulkan Q8_0. All comparisons use the same recordings.
+These historical comparisons used Whisper large-v3-turbo on Ryzen AI MAX+ 395 (Strix Halo, `gfx1151`), Linux, Gufo v0.45.0. The whisper.cpp reference is v1.8.4 Vulkan Q8_0. All backends used the same recordings. For the current candidate's separate workload, see the [installed-module registry benchmarks](docs/BENCHMARKS.md#installed-module-registry-benchmarks).
 
 **Warm HTTP, 11-second JFK clip:** 20 requests per backend after three warmups, one at a time. Client wall time includes upload and audio decoding but excludes model loading.
 
@@ -37,7 +37,16 @@ See the [full benchmark table](docs/BENCHMARKS.md#accuracy-fleurs) for both erro
 
 ## Install
 
-This is an out-of-tree community extension, not a Gufo registry listing. Build it into **Gufo v0.45.0** (extension API `0.3.138`) using the [official extension guide](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/extensions.md#compiling-an-extension-in) and [Gufo build dependencies](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/install/source.md).
+Whisper Turbo is an out-of-tree community extension for **Gufo v0.45.0** (extension API `0.3.138`). [Registry PR #163](https://github.com/gufo-org/gufo-extension/pull/163) is pending; installation by registry name isn't available.
+
+Use the matching [extension SDK](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/extensions.md#what-a-module-build-needs) to install from the source repository at a full Git revision or from a local checkout:
+
+```sh
+gufo extension install "https://github.com/kuo77122/whisper-gufo-extension@${WHISPER_REVISION:?}"
+gufo extension install "${WHISPER_EXTENSION_DIR:?}"
+```
+
+Alternatively, compile the extension into Gufo with the [Gufo build dependencies](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/install/source.md).
 
 From the Gufo checkout, set `WHISPER_EXTENSION_DIR` to the absolute path of this extension checkout and run:
 
@@ -48,15 +57,7 @@ cmake -S . -B build/whisper -DCMAKE_BUILD_TYPE=Release \
 cmake --build build/whisper --target gufo --parallel
 ```
 
-A HIP-enabled build can run either backend. Set `ENGINE_ENABLE_HIP=OFF` if you only need NPU + CPU.
-
-With the matching [Gufo v0.45.0 extension SDK](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/extensions.md#what-a-module-build-needs), you can also install the module from a local checkout:
-
-```sh
-gufo extension install "${WHISPER_EXTENSION_DIR:?}"
-```
-
-Select `--whisper-hip` or the cascade NPU + CPU recipe below. The module does not support the source build's legacy AMD attention option. The cascade still needs the matching Gufo NPU runtime and designs.
+A HIP-enabled build can run either backend if its dependencies are available. Set `ENGINE_ENABLE_HIP=OFF` if you only need NPU + CPU. To use the locally compiled binary in the next section, run `build/whisper/gufo` instead of `gufo`.
 
 ## Quickstart
 
@@ -65,14 +66,14 @@ Download the six files in [models.lock.json](models.lock.json) from the [pinned 
 **HIP (no NPU device required):**
 
 ```sh
-build/whisper/gufo transcribe "${AUDIO_FILE:?}" --model "${WHISPER_MODEL_DIR:?}" \
+gufo transcribe "${AUDIO_FILE:?}" --model "${WHISPER_MODEL_DIR:?}" \
   --whisper-hip --whisper-timestamps --format json
 ```
 
 **NPU + CPU (leaves the iGPU available):** Set `WHISPER_CASCADE_DIR` to the directory built below.
 
 ```sh
-build/whisper/gufo transcribe "${AUDIO_FILE:?}" --model "${WHISPER_MODEL_DIR:?}" \
+gufo transcribe "${AUDIO_FILE:?}" --model "${WHISPER_MODEL_DIR:?}" \
   --whisper-cpu-decoder --whisper-encoder-attention cascade \
   --whisper-npu-designs "${WHISPER_CASCADE_DIR:?}" --whisper-timestamps --format json
 ```
@@ -95,6 +96,7 @@ CPU regressions run on pull requests without model weights, ROCm, or an NPU. To 
 
 ```sh
 sh tests/run_cpu.sh /path/to/gufo-source
+python3 -B -m unittest discover -s tests
 ```
 
 On Strix Halo, check the installed SDK module with both backends. Use `clear-english-voice.wav` from `tests/functional/fixtures/audio/` in the Gufo checkout, local model files, and the cascade built above:
@@ -110,7 +112,7 @@ Use `--smoke gpu` for HIP alone (no `--cascade` needed) or `--smoke npu` for NPU
 
 ## Support
 
-The candidate uses full encoder windows. The supported recipes do not use the newer attention experiment, short-window mode, or hybrid HIP decoding. See [release validation and remaining checks](docs/release-validation.md).
+Both qualified recipes use full encoder windows. Legacy `amd` encoder attention requires a compiled-in source build with XRT; it's not available in a module. `cpu`, `native`, and the short-window cascade flag are experimental and aren't part of either release recipe. See [release validation and remaining checks](docs/release-validation.md).
 
 ## License
 
