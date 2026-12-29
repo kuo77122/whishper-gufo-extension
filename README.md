@@ -8,6 +8,27 @@ Run OpenAI Whisper large-v3-turbo with the Gufo CLI or its OpenAI-compatible tra
 
 </div>
 
+## Results
+
+Whisper large-v3-turbo on Ryzen AI MAX+ 395 (Strix Halo, `gfx1151`), Linux, Gufo v0.45.0. The whisper.cpp reference is v1.8.4 Vulkan Q8_0. All comparisons use the same recordings.
+
+**Warm HTTP, 11-second JFK clip:** 20 requests per backend after three warmups, one at a time. Client wall time includes upload and audio decoding but excludes model loading.
+
+| Backend | Median per clip | P95 |
+| --- | ---: | ---: |
+| Gufo NPU + CPU | 601.6 ms | 605.7 ms |
+| Gufo HIP | 209.0 ms | 213.8 ms |
+| whisper.cpp Vulkan Q8_0 | 408.7 ms | 411.1 ms |
+| FastFlowLM 1.0.16 | 1,169.1 ms | 1,173.1 ms |
+
+**FLEURS accuracy:** One recording per sentence. Here is the first completed locale from the all-language run. Transcript agreement compares each Gufo output with Q8_0 after character normalization.
+
+| Language | Sentences | NPU + CPU CER | HIP CER | Vulkan Q8_0 CER | Agreement with Q8_0 (NPU / HIP) | Median per sentence (NPU / HIP / Q8_0) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Afrikaans | 233 | 14.87% | 14.89% | 15.41% | 93 / 93 | 656 / 235 / 437 ms |
+
+The [102-locale report](docs/BENCHMARKS.md#run-all-102-fleurs-locales) shows the same comparison plus WER, and marks unfinished locales as pending. See [earlier results](docs/BENCHMARKS.md#accuracy-fleurs) for the completed English, Mandarin, and Japanese comparison. The timer measures HTTP wall time. These runs did not collect CPU time per sentence.
+
 ## Install
 
 This is an out-of-tree community extension, not a Gufo registry listing. Build it into **Gufo v0.45.0** (extension API `0.3.138`) using the [official extension guide](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/extensions.md#compiling-an-extension-in) and [Gufo build dependencies](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/install/source.md).
@@ -54,11 +75,9 @@ sh bench/build_release_cascade.sh "${MLIR_AIR_SOURCE:?}" "${WHISPER_CASCADE_DIR:
 
 The script builds `cascade.xclbin` and `cascade.insts` locally for the full 1,500-position encoder window. Gufo checks the padding mask at startup. NPU + CPU requires Gufo's BFP designs, working XRT and `amdxdna`, and a CPU with AVX-512 VNNI and VL. HIP requires a compatible ROCm build with hipBLASLt and does not need the cascade files. Neither path uses FastFlowLM libraries or precompiled FastFlowLM kernels.
 
-## Hardware and results
+## Support
 
-Tested on Linux x86-64 with AMD Ryzen AI MAX+ 395 (Strix Halo, `gfx1151`). See [benchmarks](docs/BENCHMARKS.md) for per-language FLEURS accuracy and warm HTTP comparisons with FastFlowLM and whisper.cpp Vulkan.
-
-The candidate uses the known-good full-window backends. It does not include the newer attention experiment, short-window mode, or hybrid HIP decoding in its supported recipes. JFK agreement is not a general accuracy guarantee. See [release validation and remaining checks](docs/release-validation.md).
+The candidate uses full encoder windows. The supported recipes do not use the newer attention experiment, short-window mode, or hybrid HIP decoding. See [release validation and remaining checks](docs/release-validation.md).
 
 ## License
 

@@ -61,6 +61,14 @@ python3 bench/fleurs_all.py --out "$BENCH_OUT" "$NPU_URL" "$HIP_URL" "$VULKAN_Q8
 
 The runner downloads one locale at a time and keeps its sentence list, transcripts, and scores. Rerun the same command with the same builds, weights, and output directory to resume. For a smoke test, use a separate output directory and pass `--limit 1 --locale fr_fr --locale ceb_ph`.
 
+Render the comparison while the run is in progress or after completion:
+
+```sh
+python3 bench/fleurs_results.py "$BENCH_OUT" > fleurs-results.md
+```
+
+The report lists all 102 locales. Finished rows show sentence counts, CER/WER, agreement against Q8_0 after CER normalization, and median HTTP time per sentence. Pending rows do not carry partial scores. The timer measures client wall time, not process CPU time. Use the separate warm HTTP table for controlled speed comparisons.
+
 The 83 locales with a shared Whisper language token run with the language specified. The remaining 19 use auto-detection on all three backends and are reported separately; transcription on those clips does not establish native language support. The campaign reports WER and CER with combining marks preserved. It screens each fixed-language locale for a degradation greater than **0.5 percentage points** against Q8_0, using CER where whitespace is not a useful word boundary and WER elsewhere. A flag calls for inspecting the transcripts; it is not a significance test. The narrower published table above retains its original scoring rules, including the separate script-normalized Mandarin result.
 
 ## Speed: warm HTTP transcription
