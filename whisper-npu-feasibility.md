@@ -1024,6 +1024,8 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_block_w
 
 JFK、30 秒與 41.86 秒測例的文字及時間戳皆與全窗相同，後兩檔使用原窗。基準使用 `compare_cascade_windows.py`，依服務提供 `--fixed` 或 `--short`；加 `--llm` 會另跑有重疊證據的 prefill／decode 與 LLM 獨跑對照。原始記錄：本機 `short-window/{stack-*,http-*,coload-*}`。
 
+**雙語 FLEURS：短窗不通過品質門檻。** 不開時間戳，對照既有全窗預測的同一份固定測試集。英文 350 筆（319 筆用短窗），WER **6.742% → 6.704%**；華語 349 筆（275 筆用短窗），CER **7.899% → 10.876%（+2.977 個百分點）**，統一繁簡後 **7.843% → 10.772%（+2.929 個百分點）**。兩筆華語錄音（ID `1794`、`1813`）合計多出 350 次字元編輯，約占華語淨增錯誤的 94%。另外重跑這兩筆 HTTP：短窗都標記 `incomplete`，全窗都正常完成，沒有重現長輸出。短窗保留為實驗選項，不作預設或品質合格路徑。下次可先驗證「短窗未完成才以全窗重跑」，再重跑全量品質及尾端延遲；本輪未啟用重試。原始記錄：本機 `short-window/{quality*,outlier-*}`。
+
 #### STEEL 式 MemTile 雙緩衝：單算子略快，四層未改善
 
 `cascade_steel_overlap.py` 只讓 1,500-key cascade 的 Q/K、V 搬運在 L2 記憶體 tile 使用雙緩衝，保持 L1、算術核心、遮罩及 shim 指令不變。編譯結果確認 DMA 會在兩組緩衝區交替，MemTile DMA 描述符從 48 增至 80；不是整套 STEEL 移植。
