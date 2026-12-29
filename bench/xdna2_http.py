@@ -12,7 +12,7 @@ from xdna2_baseline import HIP_DECODER, HIP_ENCODER, NPU_DECODER, NPU_ENCODER
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('backend', choices=('npu', 'hip', 'fastflowlm'))
+    p.add_argument('backend', choices=('npu', 'hip', 'fastflowlm', 'vulkan'))
     p.add_argument('url')
     p.add_argument('audio', type=Path)
     p.add_argument('out', type=Path)
@@ -25,6 +25,8 @@ def main():
     command = ['curl', '-fsS', '--max-time', '20', '-w', '\n%{time_total}', a.url,
                '-F', f'model={target}', '-F', 'language=en', '-F', 'response_format=verbose_json',
                '-F', 'temperature=0', '-F', f'file=@{a.audio}']
+    if a.backend == 'vulkan':
+        command += ['-F', 'temperature_inc=0']
     first = None
     elapsed = []
     with a.out.open('x') as out:
@@ -34,7 +36,7 @@ def main():
             result = json.loads(body)
             if not result['text'].strip() or not result.get('segments') or result.get('incomplete'):
                 raise ValueError('expected a completed timed transcript')
-            if a.backend != 'fastflowlm':
+            if a.backend in ('npu', 'hip'):
                 encoder, decoder = (NPU_ENCODER, NPU_DECODER) if a.backend == 'npu' else (HIP_ENCODER, HIP_DECODER)
                 for stage, name in [('audio_encoder', encoder), ('text_decoder', decoder)]:
                     proof = result['inference_provenance'][stage]

@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 REVISION = "70bb2e84b976b7e960aa89f1c648e09c59f894dd"
-LOCALES = {"en_us": ("en", "wer"), "cmn_hans_cn": ("zh", "cer")}
+LOCALES = {"en_us": ("en", "wer"), "cmn_hans_cn": ("zh", "cer"), "ja_jp": ("ja", "cer")}
 
 
 def load_split(path):
@@ -209,6 +209,16 @@ def load_predictions(path, rows, locale, subset):
     return {key: record["text"] for key, record in preds.items()}
 
 
+def summarize(args):
+    rows = load_split(args.tsv)
+    predictions = load_predictions(args.predictions, rows, args.locale, False)
+    result = {"clips": len(rows), "wer_pct": score(rows, predictions, "wer"),
+              "cer_pct": score(rows, predictions, "cer")}
+    if args.converter:
+        result["unified_script_cer_pct"] = score(rows, predictions, "cer", args.converter)
+    print(json.dumps(result))
+
+
 def compare(args):
     _, metric = LOCALES[args.locale]
     rows = load_split(args.tsv)
@@ -260,7 +270,12 @@ def main():
     evaluate.add_argument("--reference", type=Path, required=True)
     evaluate.add_argument("--converter", nargs="+", help="command converting each stdin line to simplified Chinese")
     evaluate.add_argument("--subset", action="store_true", help="score a matching smoke subset without a pass verdict")
+    summary = commands.add_parser("score", parents=[common], help="score full-split predictions against FLEURS labels")
+    summary.add_argument("--predictions", type=Path, required=True)
+    summary.add_argument("--converter", nargs="+", help="command converting each stdin line to the same script")
     args = root.parse_args()
+    if args.command == "score":
+        return summarize(args)
     if args.command == "compare":
         return compare(args)
     if args.limit < 0:
