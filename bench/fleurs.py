@@ -15,8 +15,9 @@ from pathlib import Path
 
 
 REVISION = "70bb2e84b976b7e960aa89f1c648e09c59f894dd"
-LOCALES = {"en_us": ("en", "wer"), "cmn_hans_cn": ("zh", "cer"), "ja_jp": ("ja", "cer")}
-WHISPER_CPP_LANGUAGE_NAMES = {"en": "english", "zh": "chinese", "ja": "japanese"}
+LOCALE_CONFIG = json.loads(Path(__file__).with_name("fleurs_locales.json").read_text(encoding="utf-8"))
+LOCALES = {locale: (code, metric) for locale, (code, _, metric) in LOCALE_CONFIG.items()}
+WHISPER_CPP_LANGUAGE_NAMES = {code: name for code, name, _ in LOCALE_CONFIG.values() if code}
 
 
 def load_split(path):
@@ -36,7 +37,8 @@ def normalize(text, metric):
     text = unicodedata.normalize("NFC", re.sub(r"\([^)]*\)|（[^）]*）", "", text)).lower()
     if metric == "wer":
         return "".join(c if unicodedata.category(c)[0] in "LNM" else " " for c in text).split()
-    return [c for c in text if unicodedata.category(c)[0] in "LN"]
+    categories = "LNM" if metric == "cer_with_marks" else "LN"
+    return [c for c in text if unicodedata.category(c)[0] in categories]
 
 
 def distance(ref, hyp):
@@ -70,11 +72,13 @@ def score(rows, predictions, metric, convert=None):
 
 def transcribe(url, language, model, path, timeout, *, whisper_cpp=False):
     boundary = secrets.token_hex(16)
-    fields = {"model": model, "language": language, "response_format": "verbose_json"}
+    fields = {"model": model, "response_format": "verbose_json"}
+    if language:
+        fields["language"] = language
     endpoint = "/v1/audio/transcriptions"
     if whisper_cpp:
         endpoint = "/inference"
-        fields.update(temperature="0", temperature_inc="0")
+        fields.update(language=language or "auto", temperature="0", temperature_inc="0")
     body = "".join(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'
                    for key, value in fields.items())
     body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
@@ -86,7 +90,7 @@ def transcribe(url, language, model, path, timeout, *, whisper_cpp=False):
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         result = json.load(response)
-    if whisper_cpp and result.get("language") not in (language, WHISPER_CPP_LANGUAGE_NAMES[language]):
+    if whisper_cpp and language and result.get("language") not in (language, WHISPER_CPP_LANGUAGE_NAMES[language]):
         raise ValueError(f"{path}: expected whisper.cpp language {language}, got {result.get('language')!r}")
     return result
 
@@ -172,6 +176,8 @@ def run(args):
                     or info.get("cpu_fallback") is not False):
                 raise ValueError(f"sentence {key}: expected verified {stage} backend {backend}, got {info}")
         records[key] = {"file": path, "text": response["text"], "ms": elapsed}
+        if language is None:
+            records[key]["detected_language"] = response.get("language")
         if len(encoders) > 1:
             records[key]["encoder_backend"] = response["inference_provenance"]["audio_encoder"]["backend"]
         checkpoint(args, split, records, settings)
@@ -222,7 +228,8 @@ def summarize(args):
     rows = load_split(args.tsv)
     predictions = load_predictions(args.predictions, rows, args.locale, False)
     result = {"clips": len(rows), "wer_pct": score(rows, predictions, "wer"),
-              "cer_pct": score(rows, predictions, "cer")}
+              "cer_pct": score(rows, predictions, "cer"),
+              "cer_with_marks_pct": score(rows, predictions, "cer_with_marks")}
     if args.converter:
         result["unified_script_cer_pct"] = score(rows, predictions, "cer", args.converter)
     print(json.dumps(result))
@@ -288,6 +295,8 @@ def main():
     if args.command == "score":
         return summarize(args)
     if args.command == "compare":
+        if LOCALES[args.locale][0] is None:
+            root.error("the fixed-language accuracy gate does not apply to auto-detect locales")
         return compare(args)
     if args.limit < 0:
         root.error("--limit must be nonnegative")

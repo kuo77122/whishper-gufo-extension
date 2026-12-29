@@ -51,6 +51,18 @@ sys.stdout.write(OpenCC("t2s").convert(sys.stdin.read()))
 
 A converter reads one sentence per line from stdin and returns one sentence per line, in the same order. It is not an inference dependency.
 
+### Run all 102 FLEURS locales
+
+Start all three servers as above and pass their base URLs in NPU + CPU, HIP, and Vulkan Q8_0 order:
+
+```sh
+python3 bench/fleurs_all.py --out "$BENCH_OUT" "$NPU_URL" "$HIP_URL" "$VULKAN_Q8_URL"
+```
+
+The runner downloads one locale at a time and keeps its sentence list, transcripts, and scores. Rerun the same command with the same builds, weights, and output directory to resume. For a smoke test, use a separate output directory and pass `--limit 1 --locale fr_fr --locale ceb_ph`.
+
+The 83 locales with a shared Whisper language token run with the language specified. The remaining 19 use auto-detection on all three backends and are reported separately; transcription on those clips does not establish native language support. The campaign reports WER and CER with combining marks preserved. It screens each fixed-language locale for a degradation greater than **0.5 percentage points** against Q8_0, using CER where whitespace is not a useful word boundary and WER elsewhere. A flag calls for inspecting the transcripts; it is not a significance test. The narrower published table above retains its original scoring rules, including the separate script-normalized Mandarin result.
+
 ## Speed: warm HTTP transcription
 
 The host is an AMD Ryzen AI MAX+ 395 with Radeon 8060S (`gfx1151`), on Linux `7.3.11-300.fc45.x86_64`, in the platform's performance mode. Requests were sent one at a time over loopback, in separate server runs. Timing starts at the client and includes upload, inference and response download, but excludes model loading. All paths use Whisper large-v3-turbo, English and timestamped `verbose_json`; weight formats and decoding implementations differ. The ratios compare complete application paths, not isolated devices or matched-precision kernels.
