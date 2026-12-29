@@ -12,7 +12,7 @@ import tempfile
 from air.backend.xrt import XRTBackend
 
 
-def main():
+def main(argv=None, *, omit_pingpong="all"):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mlir_air_source", type=Path)
     parser.add_argument("output_dir", type=Path)
@@ -24,7 +24,7 @@ def main():
     parser.add_argument("--graph-source", type=Path, help="substitute the AIR graph for an ablation")
     parser.add_argument("--stack-size", type=int, choices=(2048, 4096), default=2048)
     parser.add_argument("--work-dir", type=Path, help="retain compiler intermediates in a new directory")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     src = args.mlir_air_source.resolve() / "programming_examples/flash_attention/kernel_fusion_based"
     kernel = args.kernel_source.resolve() if args.kernel_source else src / "attn_npu2.cc"
@@ -69,7 +69,7 @@ def main():
                 valid_keys=args.valid_keys if args.valid_keys < rows else None,
                 fused_merge=args.fused_merge,
             )
-            backend = XRTBackend(target_device="npu2", output_format="xclbin", omit_pingpong="all",
+            backend = XRTBackend(target_device="npu2", output_format="xclbin", omit_pingpong=omit_pingpong,
                                  runtime_loop_tiling_sizes=[1, 1, 1], kernel_name="MLIR_AIE",
                                  instance_name="attention_bf16", stack_size=args.stack_size)
             backend.compile(module, output_binary_name=str(output / "cascade"),

@@ -988,7 +988,7 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_block_w
 
 重跑時以 BFP 與 cascade 的編譯器 CDO 目錄和原始 `switch/to_attn.txn` 為輸入，使用 `--lock-replay-output` 把新交易寫到另一個 bundle；其他映像、指令及 `to_mm.txn` 不變。用 `native-replay`、`first` 和 `after-bfp` 比對。原始紀錄：本機 `cascade-warm/boot-diff.log` 與 `cascade-warm/lock-replay-vHkL/`。**階段結論：封存全八欄 warm switch，保留分離上下文；目前沒有可報的效能收益。**
 
-#### NPU 待做：保留分離上下文，不占用 iGPU
+#### NPU 加速對照：保留分離上下文，不占用 iGPU
 
 1. **優先隔離 attention 後的輸出投影等待。** 用同一份已算好的 attention 張量與同一個 Gufo BFP `O` 投影，比較連跑 BFP 與 cascade 完成後立刻派送；各自拆開打包、提交、等待和解包，也分開看第一次及後續 BFP 派送。現有四層 `O` 投影送出到完成約 11.6 ms，CPU attention 對照約 2.6 ms；差額不是已確認的切換成本。先找出可改善的區段，不重開共用上下文。
 2. **短檔的 NPU encoder 長度分桶。** 先做一個 15 秒／750 列的全八欄探針，讓 BFP 投影和 cascade 都少算列；不是只在仍執行 1,500 列的核心多加遮罩。保留 30 秒原路徑作對照。縮窗不是等價轉換，只有固定音檔端到端 P50／P95 下降、雙語 FLEURS 與窗尾／時間戳不退才採用。
@@ -1023,3 +1023,15 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_block_w
 | Vulkan Qwen3-4B decode 共跑 | 944.01／948.81 ms | 665.97／671.25 ms | 486.54 → 486.41 ms；67.02 → 69.40 token/s |
 
 JFK、30 秒與 41.86 秒測例的文字及時間戳皆與全窗相同，後兩檔使用原窗。基準使用 `compare_cascade_windows.py`，依服務提供 `--fixed` 或 `--short`；加 `--llm` 會另跑有重疊證據的 prefill／decode 與 LLM 獨跑對照。原始記錄：本機 `short-window/{stack-*,http-*,coload-*}`。
+
+#### STEEL 式 MemTile 雙緩衝：單算子略快，四層未改善
+
+`cascade_steel_overlap.py` 只讓 1,500-key cascade 的 Q/K、V 搬運在 L2 記憶體 tile 使用雙緩衝，保持 L1、算術核心、遮罩及 shim 指令不變。編譯結果確認 DMA 會在兩組緩衝區交替，MemTile DMA 描述符從 48 增至 80；不是整套 STEEL 移植。
+
+| 固定 JFK，兩輪各 20 次 | 單緩衝 | L2 雙緩衝 |
+| --- | ---: | ---: |
+| 獨立 attention 派送 P50（ms） | 3.503／3.488 | 3.436／3.460 |
+| 四層總 P50（ms） | 61.248／61.022 | 61.335／61.231 |
+| 四層總 P95（ms） | 62.066／61.599 | 61.615／61.916 |
+
+兩組獨立探針均通過遮罩檢查、相對 L2 都是 **0.68295%**。四層依 ABBA 順序量測；末層對參考的 L2／cosine 相同至列印精度，不代表逐值相同。雙緩衝沒有降低四層 P50，P95 也沒有一致改善，不採用。重跑時用相同 `--kernel-source` 和原本 `build_encoder_cascade.py` 的 1,500-key 映像作對照。原始記錄：本機 `steel-overlap/`。
