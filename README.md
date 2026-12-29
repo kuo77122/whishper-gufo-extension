@@ -89,6 +89,25 @@ sh bench/build_release_cascade.sh "${MLIR_AIR_SOURCE:?}" "${WHISPER_CASCADE_DIR:
 
 The script builds `cascade.xclbin` and `cascade.insts` locally for the full 1,500-position encoder window. Gufo checks the padding mask at startup. NPU + CPU requires Gufo's BFP designs, working XRT and `amdxdna`, and a CPU with AVX-512 VNNI and VL. HIP requires a compatible ROCm build with hipBLASLt and does not need the cascade files. Neither path uses FastFlowLM libraries or precompiled FastFlowLM kernels.
 
+## Tests
+
+CPU regressions run on pull requests without model weights, ROCm, or an NPU. To run them locally, use a C++23 compiler, Python 3, Rust 1.89 or newer, and a separate Gufo v0.45.0 source checkout:
+
+```sh
+sh tests/run_cpu.sh /path/to/gufo-source
+```
+
+On Strix Halo, check the installed SDK module with both backends. Use `clear-english-voice.wav` from `tests/functional/fixtures/audio/` in the Gufo checkout, local model files, and the cascade built above:
+
+```sh
+python3 bench/registry_asr.py --smoke both \
+  --gufo /path/to/gufo --model /path/to/whisper-large-v3-turbo \
+  --audio /path/to/clear-english-voice.wav --cascade "${WHISPER_CASCADE_DIR:?}" \
+  --out /path/to/new-smoke-output
+```
+
+Use `--smoke gpu` for HIP alone (no `--cascade` needed) or `--smoke npu` for NPU + CPU alone. The smoke test checks backend provenance, transcript and segment bounds, concurrent requests, silence, malformed audio, and recovery after cancellation. It writes server logs, not benchmark results.
+
 ## Support
 
 The candidate uses full encoder windows. The supported recipes do not use the newer attention experiment, short-window mode, or hybrid HIP decoding. See [release validation and remaining checks](docs/release-validation.md).

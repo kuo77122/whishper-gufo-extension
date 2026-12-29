@@ -3,12 +3,14 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import ctypes
 from datetime import date
 import hashlib
 import http.client
 import io
 import json
+import math
 from pathlib import Path
 import platform
 import re
@@ -150,11 +152,73 @@ def burst(port, upload, concurrency, mode, reference):
     return [reply[1] for reply in replies], time.monotonic() - start
 
 
-def measure(args, mode, audio):
+def server_command(args, mode):
     flag = ["--whisper-hip"] if mode == "gpu" else ["--whisper-cpu-decoder", "--whisper-encoder-attention",
                                                     "cascade", "--whisper-npu-designs", str(args.cascade)]
-    command = [str(args.gufo), "serve", "asr", "--host", "127.0.0.1", "--port", str(args.port),
-               "--model", str(args.model), "--no-download", "--whisper-timestamps", *flag]
+    return [str(args.gufo), "serve", "asr", "--host", "127.0.0.1", "--port", str(args.port),
+            "--model", str(args.model), "--no-download", "--whisper-timestamps", *flag]
+
+
+@contextmanager
+def server(command, port, log):
+    with log.open("w") as server_log:
+        with subprocess.Popen(command, stdout=server_log, stderr=subprocess.STDOUT) as process:
+            try:
+                ready(port, process)
+                yield process
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+
+
+def exercise_requests(port, upload, audio, mode, reference, log):
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        speech = pool.submit(request, port, upload)
+        silence = pool.submit(request, port, multipart(wav_variant(audio, silence=True)))
+        check(speech.result(), mode, reference)
+        status, silent, _, _ = silence.result()
+        if status != 200 or silent.get("text", "").strip():
+            raise ValueError("concurrent silent request returned speech or an error")
+    invalid, _, _, _ = request(port, multipart(b"not a WAV"))
+    if invalid != 400:
+        raise ValueError(f"malformed audio returned HTTP {invalid}, expected 400")
+    check(request(port, upload), mode, reference)
+    cancelled = cancel(port, multipart(wav_variant(audio, repeats=5)), log)
+    check(request(port, upload), mode, reference)
+    return invalid, cancelled
+
+
+def smoke(args, mode, audio):
+    upload = multipart(audio)
+    log = args.out / f"{mode}-smoke.log"
+    with server(server_command(args, mode), args.port, log):
+        reference, _, _ = check(request(args.port, upload), mode)
+        text, segments = reference
+        if "every building is constructed stone by stone" not in text.lower():
+            raise ValueError(f"fixture transcript lost its reference phrase: {text!r}")
+        with wave.open(io.BytesIO(audio)) as wav:
+            duration = wav.getnframes() / wav.getframerate()
+        previous = 0.0
+        for segment in segments:
+            start, end = segment["start"], segment["end"]
+            if not (math.isfinite(start) and math.isfinite(end) and
+                    previous <= start < end <= duration and segment["text"].strip()):
+                raise ValueError(f"invalid segment bounds or empty segment text: {segment}")
+            previous = end
+        burst(args.port, upload, 4, mode, reference)
+        exercise_requests(args.port, upload, audio, mode, reference, log)
+    print(f"PASS: {mode}: transcript, timestamps, concurrency, silence, invalid audio, cancellation and recovery",
+          flush=True)
+    return reference
+
+
+def measure(args, mode, audio):
+    command = server_command(args, mode)
     upload = multipart(audio)
     load, result = [], None
     used = device_memory() if mode == "gpu" else None
@@ -162,61 +226,39 @@ def measure(args, mode, audio):
     for iteration in range(3):
         log = args.out / f"{mode}-{iteration}.log"
         start = time.monotonic()
-        with log.open("w") as server_log:
-            with subprocess.Popen(command, stdout=server_log, stderr=subprocess.STDOUT) as process:
-                try:
-                    ready(args.port, process)
-                    load.append(time.monotonic() - start)
-                    if iteration != 2:
-                        continue
-                    reference, _, _ = check(request(args.port, upload), mode)
-                    if "stone" not in reference[0].lower():
-                        raise ValueError("the Gufo English fixture transcript lost its reference phrase")
-                    single = [check(request(args.port, upload), mode, reference)[1:] for _ in range(5)]
-                    device_peak = None
-                    if used:
-                        peak = [used()]
-                        stop = threading.Event()
-                        def sample():
-                            while not stop.wait(0.025):
-                                peak.append(used())
-                        with ThreadPoolExecutor(max_workers=1) as pool:
-                            sampling = pool.submit(sample)
-                            try:
-                                for _ in range(3):
-                                    check(request(args.port, upload), mode, reference)
-                            finally:
-                                stop.set()
-                            sampling.result()
-                        device_peak = max(peak)
-                    resident_peak = peak_resident(process.pid)
-                    concurrent = {count: [burst(args.port, upload, count, mode, reference) for _ in range(3)]
-                                  for count in (1, 2, 4, 8)}
-                    with ThreadPoolExecutor(max_workers=2) as pool:
-                        speech = pool.submit(request, args.port, upload)
-                        silence = pool.submit(request, args.port, multipart(wav_variant(audio, silence=True)))
-                        check(speech.result(), mode, reference)
-                        status, silent, _, _ = silence.result()
-                        if status != 200 or silent.get("text", "").strip():
-                            raise ValueError("concurrent silent request returned speech or an error")
-                    invalid, _, _, _ = request(args.port, multipart(b"not a WAV"))
-                    if invalid != 400:
-                        raise ValueError(f"malformed audio returned HTTP {invalid}, expected 400")
-                    check(request(args.port, upload), mode, reference)
-                    cancelled = cancel(args.port, multipart(wav_variant(audio, repeats=5)), log)
-                    check(request(args.port, upload), mode, reference)
-                    result = {"command": command, "load_s": load, "single": single, "concurrent": concurrent,
-                              "peak_resident_bytes": resident_peak, "peak_device_memory_bytes": device_peak,
-                              "idle_device_memory_bytes": device_idle,
-                              "text": reference[0], "segments": reference[1], "invalid_status": invalid,
-                              "cancellation_log": cancelled}
-                finally:
-                    process.terminate()
+        with server(command, args.port, log) as process:
+            load.append(time.monotonic() - start)
+            if iteration != 2:
+                continue
+            reference, _, _ = check(request(args.port, upload), mode)
+            if "stone" not in reference[0].lower():
+                raise ValueError("the Gufo English fixture transcript lost its reference phrase")
+            single = [check(request(args.port, upload), mode, reference)[1:] for _ in range(5)]
+            device_peak = None
+            if used:
+                peak = [used()]
+                stop = threading.Event()
+                def sample():
+                    while not stop.wait(0.025):
+                        peak.append(used())
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    sampling = pool.submit(sample)
                     try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
+                        for _ in range(3):
+                            check(request(args.port, upload), mode, reference)
+                    finally:
+                        stop.set()
+                    sampling.result()
+                device_peak = max(peak)
+            resident_peak = peak_resident(process.pid)
+            concurrent = {count: [burst(args.port, upload, count, mode, reference) for _ in range(3)]
+                          for count in (1, 2, 4, 8)}
+            invalid, cancelled = exercise_requests(args.port, upload, audio, mode, reference, log)
+            result = {"command": command, "load_s": load, "single": single, "concurrent": concurrent,
+                      "peak_resident_bytes": resident_peak, "peak_device_memory_bytes": device_peak,
+                      "idle_device_memory_bytes": device_idle,
+                      "text": reference[0], "segments": reference[1], "invalid_status": invalid,
+                      "cancellation_log": cancelled}
     return result
 
 
@@ -285,24 +327,36 @@ def registry(args, raw, audio):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("gufo", "model", "cascade", "audio", "out"):
+    for name in ("gufo", "model", "audio", "out"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--port", type=int, default=18988)
-    parser.add_argument("--gufo-revision", required=True)
-    parser.add_argument("--extension-revision", required=True)
+    parser.add_argument("--cascade", type=Path)
+    parser.add_argument("--smoke", choices=("both", *MODES),
+                        help="run HTTP checks without collecting performance measurements")
+    parser.add_argument("--gufo-revision")
+    parser.add_argument("--extension-revision")
     args = parser.parse_args()
-    if not all(re.fullmatch(r"[a-f0-9]{40}", ref) for ref in (args.gufo_revision, args.extension_revision)):
-        parser.error("revisions must be full Git SHAs")
+    if args.smoke != "gpu" and args.cascade is None:
+        parser.error("--cascade is required when testing NPU")
+    if not args.smoke and not all(ref and re.fullmatch(r"[a-f0-9]{40}", ref)
+                                  for ref in (args.gufo_revision, args.extension_revision)):
+        parser.error("benchmarks require both revisions as full Git SHAs")
     audio = args.audio.read_bytes()
     if hashlib.sha256(audio).hexdigest() != "41ff28fbea935f45dae8a760100609bf39a64dccbedc742edb4f0711d516ef5a":
         parser.error("expected Gufo's 10-second clear-english-voice.wav fixture")
     diagnostics = json.loads(subprocess.check_output(
         [args.gufo, "diagnose", "--section", "extensions", "--json"], text=True))
     extensions = diagnostics["builtExtensions"]
-    if not any(e["name"] == "whisper_turbo" and e["version"] == "0.1.0"
+    if not any(e["name"] == "whisper_turbo" and (args.smoke or e["version"] == "0.1.0")
                and e["source"].startswith("module:") for e in extensions):
-        parser.error("expected the installed Whisper Turbo 0.1.0 module, not a built-in provider")
+        parser.error("expected an installed Whisper Turbo module, not a built-in provider")
     args.out.mkdir()
+    if args.smoke:
+        modes = MODES if args.smoke == "both" else (args.smoke,)
+        references = [smoke(args, mode, audio) for mode in modes]
+        if args.smoke == "both" and references[0] != references[1]:
+            raise ValueError("HIP and NPU + CPU disagree on fixture text or segments")
+        return
     raw = {}
     for mode in MODES:
         raw[mode] = measure(args, mode, audio)
