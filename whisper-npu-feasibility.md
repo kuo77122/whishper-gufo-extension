@@ -947,4 +947,18 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_block_w
 
 四層 JFK、每輪 20 次，順序為分離 → 共用 → 共用 → 分離。分離版為 **61.58／61.68 ms P50、62.56／62.26 ms P95**，四層相對 L2 與原版相同至列印精度。共用版仍在第 0 層 attention 不一致，同一元素在兩輪分別是 `0.014526`、`0.005554`，分離版是 `0.007019`；差異仍在 QKV 產生之後。這組對照顯示缺少 shim 完成等待不是唯一原因；不能從消除這項警告推論其他硬體狀態已正確重設。
 
-不採用完成等待版或共用版作正式路徑。若繼續追查，先比較「同一 BFP 映像初次切入 cascade」與「已執行 BFP 再切入」，用同一份固定 QKV，分辨首次配置就有差異，還是前一個核心的執行狀態所致。紀錄：本機 `cascade-warm/drain-{build,split-*,warm-*}.log`。
+不採用完成等待版或共用版作正式路徑。紀錄：本機 `cascade-warm/drain-{build,split-*,warm-*}.log`。
+
+#### 固定 QKV：第一次切入就出錯，不必先執行 BFP
+
+從 JFK fixture 的 encoder 輸入取三種列位移，作為非均勻且固定的 Q/K/V，不使用 BFP 投影輸出。每個程序先確認獨立 cascade 連跑兩次逐值相同，再用共用上下文跑三次。原始與補完 DMA 等待兩套資產，各做兩輪、每輪涵蓋三種切換：
+
+| `encoder_block_warm` 模式 | 共用上下文的前置操作 | 相對 L2 範圍（兩套資產） |
+| --- | --- | ---: |
+| `first` | 載入 BFP 映像後第一次切入 cascade，不執行 BFP | 11.19%–25.18% |
+| `roundtrip` | 切入 cascade 並跑遮罩檢查，切回 BFP，未執行 BFP 就再次切入 cascade | 10.93%–20.17% |
+| `after-bfp` | 先確認真實 BFP QKV 投影完成，再第一次切入 cascade；不使用該次投影輸出 | 12.31%–24.04% |
+
+12 個程序、36 次共用派送全部與分離版不一致。這是固定輸入的 attention 張量差異，不是轉錄錯誤率。**可排除 BFP 運算或多次往返才觸發；問題第一次用 BFP 映像的上下文載入 cascade 就會發生。** 目前仍未分離「手動套用的 cascade 配置交易」和「BFP 映像或上下文本身」；下一個鑑別對照是在 cascade 自己的上下文重播它的配置交易，而不執行 BFP。正式路徑不變。
+
+重跑：沿用前節命令，最後三個參數改成 `"$WARM_BUNDLE" 1 first`（或 `roundtrip`、`after-bfp`），並把迭代數改為 `3`。輸出 `fixed_qkv` 比對結果，不報效能；有差異時返回 `1`。紀錄：本機 `cascade-warm/fixed-{clean,drain}-*.log`。

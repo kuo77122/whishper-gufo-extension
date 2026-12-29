@@ -197,8 +197,11 @@ int main(int argc, char** argv) {
     static_assert(kRows == whisper_bench::kRows && kDim == whisper_bench::kWidth &&
                   kHeads == whisper_bench::kHeads);
 #elif defined(WHISPER_BENCH_WARM_CASCADE)
-    if (argc < 6 || argc > 7 || (argc == 7 && std::string_view(argv[6]) != "split"))
-      throw std::runtime_error("usage: encoder_block_warm FIXTURE ITERATIONS POOL_SHARES WARM_BUNDLE LAYERS [split]");
+    const std::string_view mode = argc == 7 ? argv[6] : "";
+    const bool fixed_qkv = mode == "first" || mode == "roundtrip" || mode == "after-bfp";
+    if (argc < 6 || argc > 7 || (argc == 7 && mode != "split" && !fixed_qkv))
+      throw std::runtime_error("usage: encoder_block_warm FIXTURE ITERATIONS POOL_SHARES WARM_BUNDLE LAYERS "
+                               "[split|first|roundtrip|after-bfp]");
     const std::filesystem::path bundle(argv[4]);
     const bool warm_context = argc == 6;
 #else
@@ -220,6 +223,10 @@ int main(int argc, char** argv) {
     const unsigned layer_count = argc > 5 ? positive(argv[5], "layers") : 1;
     if (layer_count > kMaxLayers)
       throw std::runtime_error("Whisper Turbo has at most 32 encoder layers");
+#ifdef WHISPER_BENCH_WARM_CASCADE
+    if (fixed_qkv && layer_count != 1)
+      throw std::runtime_error("fixed QKV probes require one layer");
+#endif
     if (pools > hardware)
       throw std::runtime_error("pool shares exceed the number of hardware threads");
     if constexpr (std::endian::native != std::endian::little)
@@ -318,9 +325,53 @@ int main(int argc, char** argv) {
       program.Start(instructions, {}).Wait();
       return Millis(start);
     };
-    if (warm_context) {
+    if (warm_context || fixed_qkv) {
       to_attn = program.LoadInstructions(bundle / "switch/to_attn.txn");
       to_mm = program.LoadInstructions(bundle / "switch/to_mm.txn");
+    }
+    if (fixed_qkv) {
+      // Same nonuniform input for all epochs, independent of any BFP dispatch.
+      for (std::size_t row = 0; row < kRows; ++row) {
+        std::copy_n(x.data() + row * kDim, kDim, qkvbuf.data() + row * 3 * kDim);
+        std::copy_n(x.data() + ((row + 17) % kRows) * kDim, kDim, qkvbuf.data() + row * 3 * kDim + kDim);
+        std::copy_n(x.data() + ((row + 31) % kRows) * kDim, kDim, qkvbuf.data() + row * 3 * kDim + 2 * kDim);
+      }
+      std::vector<float> expected(kElements);
+      cascade->RunProfiled(qkvbuf.data(), expected.data());
+      cascade->RunProfiled(qkvbuf.data(), attention.data());
+      if (attention != expected)
+        throw std::runtime_error("fixed QKV split reference is not repeatable");
+      if (mode == "roundtrip") {
+        reconfigure(to_attn);
+        shared.emplace(program, bundle / "attn");
+        reconfigure(to_mm);
+      } else if (mode == "after-bfp") {
+        // Run a real first-layer QKV projection, but never use it as attention input.
+        project(layers.front().qkv, x.data(), hidden.data());
+        if (!(gemm->TakeBusyMs() > 0.0))
+          throw std::runtime_error("fixed QKV probe did not dispatch BFP");
+      }
+      reconfigure(to_attn);
+      if (!shared) shared.emplace(program, bundle / "attn");
+      bool identical = true;
+      for (int i = 0; i < iterations; ++i) {
+        shared->RunProfiled(qkvbuf.data(), attention.data());
+        std::size_t mismatches = 0;
+        double error = 0.0, signal = 0.0;
+        for (std::size_t j = 0; j < kElements; ++j) {
+          mismatches += attention[j] != expected[j];
+          const double ref = expected[j], diff = attention[j] - ref;
+          error += diff * diff;
+          signal += ref * ref;
+        }
+        std::cout << "fixed_qkv=" << mode << " run=" << i
+                  << " different=" << mismatches << '/' << kElements
+                  << " relative_l2=" << std::setprecision(8) << std::sqrt(error / signal) << '\n';
+        identical &= mismatches == 0;
+      }
+      return identical ? 0 : 1;
+    }
+    if (warm_context) {
       reconfigure(to_attn);
       shared.emplace(program, bundle / "attn");
       reconfigure(to_mm);
