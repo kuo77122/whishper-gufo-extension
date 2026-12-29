@@ -15,12 +15,14 @@ The [benchmark report](BENCHMARKS.md) records per-language FLEURS scores for bot
 
 Candidate smoke tests rebuilt the Gufo targets with and without HIP. The generated cascade instructions matched the frozen full-window design byte for byte. A single HIP-enabled Gufo binary passed both CLI and HTTP transcription on hardware, with matching JFK text and timestamps; the NPU-only build also matched the CLI output. Both HTTP routes rejected malformed audio with HTTP 400 and accepted the next valid request. The diagnostics reported `whisper_turbo` version 0.1.0.
 
-CLI and HTTP smoke testing do not establish full ASR conformance. The release scope does not claim live transcription, streaming, cancellation reaching the device, a reviewed registry package, or support outside the tested platform.
+**Installed SDK module.** On a Gufo v0.45.0 host without a built-in Whisper provider, both backends returned matching English fixture text and timestamps. The host reported `module:` provenance. On each backend, 1, 2, 4, and 8 concurrent requests returned the same text and timestamps as a single request. A concurrent silent request returned empty text without affecting speech; malformed audio returned HTTP 400 and the next request succeeded. Disconnecting a longer upload resulted in a server-recorded HTTP 499 (`error_code=cancelled`), followed by successful transcription. This proves request cancellation and recovery, not that an already submitted device kernel stops immediately.
+
+The release does not claim live transcription, streaming accuracy, or support outside the tested platform.
 
 ## Before requesting registry review
 
 1. Confirm a reachable maintainer. The [source is MIT-licensed](../LICENSE); the model has a separate license.
 2. Verify installation by public Git URL at the exact release commit. Local SDK installation into a host with no built-in Whisper was exercised before submission; it does not prove anonymous Git fetch works.
 3. Review the [ASR conformance checklist](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/internal/extension-conformance.md) against the module evidence. Per-language FLEURS does not test code-switching or timestamp fidelity.
-4. Generate and validate the `gfx1151` results for the registry's single-request, multi-request, loading, and memory suites. `bench/registry_asr.py` runs those suites against an installed module using Gufo's pinned 10-second English fixture. It also checks request isolation, malformed-audio recovery, and disconnect cancellation. It does not report latency to first streamed text, which this release does not benchmark.
+4. Attach [benchmarks.json](benchmarks.json). It passed the registry benchmark validator with all four ASR suites on `gfx1151`. The [benchmark report](BENCHMARKS.md#installed-module-registry-benchmarks) describes the measurement and memory limits.
 5. Publish the exact reviewed source revision and submit the registry entry with its clean-tree digest. Do not distribute prebuilt kernels in the registry source tree or imply that Gufo has reviewed the extension before approval.

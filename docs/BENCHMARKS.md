@@ -75,6 +75,24 @@ The report lists all 102 locales. Finished rows show sentence counts, CER/WER, a
 
 The 83 locales with a shared Whisper language token run with the language specified. The remaining 19 use auto-detection on all three backends and are reported separately; transcription on those clips does not establish native language support. The campaign reports WER and CER with combining marks preserved. It screens each fixed-language locale for a degradation greater than **0.5 percentage points** against Q8_0, using CER where whitespace is not a useful word boundary and WER elsewhere. A flag calls for inspecting the transcripts; it is not a significance test. The narrower published table above retains its original scoring rules, including the separate script-normalized Mandarin result.
 
+## Installed module: registry benchmarks
+
+[benchmarks.json](benchmarks.json) records the four Gufo ASR suites measured with the SDK-installed module on Strix Halo. The input is Gufo v0.45.0's `tests/functional/fixtures/audio/clear-english-voice.wav` (10 seconds). Request totals include upload and audio decoding. Each single-request cell is a median of five warm requests. Each concurrency level uses three bursts; the table reports median client time per request. The model-loading measure is the median of three process starts with the OS page cache retained.
+
+| Measurement | NPU + CPU | HIP |
+| --- | ---: | ---: |
+| Single request, P50 | 592.8 ms | 202.0 ms |
+| 1 request per burst, P50 | 593.2 ms | 202.7 ms |
+| 2 concurrent requests, P50 | 891.2 ms | 302.6 ms |
+| 4 concurrent requests, P50 | 1,483.7 ms | 503.3 ms |
+| 8 concurrent requests, P50 | 2,669.8 ms | 908.5 ms |
+| Model loading to `/ready`, P50 | 1.96 s | 2.10 s |
+| Peak server RSS | 2,004.4 MiB | 511.5 MiB |
+
+Each backend serializes model execution; more concurrent requests increase queueing time without increasing aggregate throughput. Peak server RSS is not total accelerator memory. The HIP suite also reports total device-global bytes in use, with its idle baseline recorded separately; that peak includes other processes. No comparable NPU device-memory counter was available. Time to first streamed text was not measured.
+
+Use `python3 bench/registry_asr.py --help` for the reproduction options. Point `--gufo` at the binary (or launcher) that loads the module, and `--gufo-revision` and `--extension-revision` at the revisions actually measured. The runner stores transcripts, timings, and server logs locally beside `benchmarks.json`; only the benchmark report is published.
+
 ## Speed: warm HTTP transcription
 
 The host is an AMD Ryzen AI MAX+ 395 with Radeon 8060S (`gfx1151`), on Linux `7.3.11-300.fc45.x86_64`, in the platform's performance mode. Requests were sent one at a time over loopback, in separate server runs. Timing starts at the client and includes upload, inference and response download, but excludes model loading. All paths use Whisper large-v3-turbo, English and timestamped `verbose_json`; weight formats and decoding implementations differ. The ratios compare complete application paths, not isolated devices or matched-precision kernels.

@@ -1,0 +1,433 @@
+{
+  "schema": "gufo-benchmarks/2",
+  "model": {
+    "id": "whisper-large-v3-turbo",
+    "name": "Whisper large-v3-turbo",
+    "category": "asr",
+    "class": "companion",
+    "summary": "Warm HTTP transcription from the Gufo Whisper Turbo module on Strix Halo.",
+    "format": "OpenAI safetensors",
+    "variants": {
+      "default": {
+        "label": "OpenAI Whisper Turbo"
+      }
+    }
+  },
+  "hosts": {
+    "strix-halo-linux": {
+      "gpuArchitecture": "gfx1151",
+      "gpuName": "AMD Radeon 8060S Graphics",
+      "cpuModel": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+      "kernelRelease": "7.3.11-300.fc45.x86_64",
+      "osName": "Linux",
+      "platform": "Strix Halo"
+    }
+  },
+  "engines": {
+    "gufo": {
+      "name": "Gufo",
+      "role": "subject"
+    }
+  },
+  "runs": {
+    "gpu": {
+      "engine": "gufo",
+      "version": "3b440f2445c2901626220821dc0f0ebb7b6a52c1",
+      "date": "2026-12-29",
+      "host": "strix-halo-linux",
+      "command": [
+        "gufo",
+        "serve",
+        "asr",
+        "--model",
+        "whisper-large-v3-turbo",
+        "--no-download",
+        "--whisper-timestamps",
+        "--whisper-hip"
+      ],
+      "extension": {
+        "name": "whisper_turbo",
+        "version": "0.1.0",
+        "revision": "3eefb8aea90c2302d1011dd5cac4ef6059da54a8"
+      },
+      "notes": [
+        "Installed SDK module. 10 s Gufo clear English fixture; SHA-256 41ff28fbea935f45dae8a760100609bf39a64dccbedc742edb4f0711d516ef5a.",
+        "Five warm single requests, three serialized or concurrent bursts per level. Three starts with the OS page cache retained.",
+        "Peak host RSS high-water mark and, for HIP, peak device-global used bytes sampled every 25 ms over three warm requests.",
+        "Idle device-global used bytes before starting Gufo: 76366254080. The peak includes other processes and is not the module's own footprint."
+      ]
+    },
+    "npu": {
+      "engine": "gufo",
+      "version": "3b440f2445c2901626220821dc0f0ebb7b6a52c1",
+      "date": "2026-12-29",
+      "host": "strix-halo-linux",
+      "command": [
+        "gufo",
+        "serve",
+        "asr",
+        "--model",
+        "whisper-large-v3-turbo",
+        "--no-download",
+        "--whisper-timestamps",
+        "--whisper-cpu-decoder",
+        "--whisper-encoder-attention",
+        "cascade"
+      ],
+      "extension": {
+        "name": "whisper_turbo",
+        "version": "0.1.0",
+        "revision": "3eefb8aea90c2302d1011dd5cac4ef6059da54a8"
+      },
+      "notes": [
+        "Installed SDK module. 10 s Gufo clear English fixture; SHA-256 41ff28fbea935f45dae8a760100609bf39a64dccbedc742edb4f0711d516ef5a.",
+        "Five warm single requests, three serialized or concurrent bursts per level. Three starts with the OS page cache retained.",
+        "Peak host RSS high-water mark and, for HIP, peak device-global used bytes sampled every 25 ms over three warm requests."
+      ]
+    }
+  },
+  "suites": [
+    {
+      "id": "single-request",
+      "title": "Single request",
+      "axes": [
+        "audio_s",
+        "device"
+      ],
+      "metrics": [
+        "request_median_s",
+        "rtf",
+        "realtime_speed_x",
+        "audio_encode_s",
+        "text_generation_s"
+      ],
+      "fixed": {
+        "concurrency": 1
+      },
+      "results": [
+        {
+          "engine": "gufo",
+          "run": "gpu",
+          "params": {
+            "audio_s": 10,
+            "device": "HIP"
+          },
+          "status": "measured",
+          "metrics": {
+            "request_median_s": {
+              "value": 0.20198759199411143
+            },
+            "rtf": {
+              "value": 0.020198759199411144
+            },
+            "realtime_speed_x": {
+              "value": 49.507991561637766
+            },
+            "audio_encode_s": {
+              "value": 0.150638684
+            },
+            "text_generation_s": {
+              "value": 0.0503533
+            }
+          }
+        },
+        {
+          "engine": "gufo",
+          "run": "npu",
+          "params": {
+            "audio_s": 10,
+            "device": "NPU + CPU"
+          },
+          "status": "measured",
+          "metrics": {
+            "request_median_s": {
+              "value": 0.5927954759972636
+            },
+            "rtf": {
+              "value": 0.059279547599726354
+            },
+            "realtime_speed_x": {
+              "value": 16.869224555361082
+            },
+            "audio_encode_s": {
+              "value": 0.497107986
+            },
+            "text_generation_s": {
+              "value": 0.09631100000000001
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "multi-request",
+      "title": "Concurrent requests",
+      "axes": [
+        "concurrency",
+        "device"
+      ],
+      "metrics": [
+        "request_median_s",
+        "request_realtime_speed_x",
+        "realtime_speed_x"
+      ],
+      "fixed": {
+        "audio_s": 10
+      },
+      "results": [
+        {
+          "engine": "gufo",
+          "run": "gpu",
+          "params": {
+            "concurrency": 1,
+            "device": "HIP"
+          },
+          "status": "measured",
+          "metrics": {
+            "request_median_s": {
+              "value": 0.20267864600464236
+            },
+            "request_realtime_speed_x": {
+              "value": 49.33918889398417
+            },
+            "realtime_speed_x": {
+              "value": 49.23148616517158
+            }
+          }
+        },
+        {
+          "engine": "gufo",
+          "run": "gpu",
+          "params": {
+            "concurrency": 2,
+            "device": "HIP"
+          },
+          "status": "measured",
+          "metrics": {
+            "request_median_s": {
+              "value": 0.30264181199891027
+            },
+            "request_realtime_speed_x": {
+              "value": 33.04236098096058
+            },
+            "realtime_speed_x": {
+              "value": 49.57189943147577
+            }
+          }
+        },
+        {
+          "engine": "gufo",
+          "run": "gpu",
+          "params": {
+            "concurrency": 4,
+            "device": "HIP"
+          },
+          "status": "measured",
+          "metrics": {
+            "request_median_s": {
+              "value": 0.5033113925019279
+            },
+            "request_realtime_speed_x": {
+              "value": 19.868415754093416
+            },
+            "realtime_speed_x": {
+              "value": 49.63221831420764
+            }
+          }
+        },
+        {
+          "engine": "gufo",
+          "run": "gpu",
+          "params": {
+            "concurrency": 8,
+            "device": "HIP"
+          },
+          "status": "measured",
+          "metrics": {
+            "request_median_s": {
+              "value": 0.9084777730022324
+            },
+            "request_realtime_speed_x": {
+              "value": 11.007423953756353
+            },
+            "realtime_speed_x": {
+              "value": 49.492225357915636
+            }
+          }
+        },
+        {
+          "engine": "gufo",
+          "run": "npu",
+          "params": {
+            "concurrency": 1,
+            "device": "NPU + CPU"
+          },
+          "status": "measured",
+          "metrics": {
+            "request_median_s": {
+              "value": 0.5932439919997705
+            },
+            "request_realtime_speed_x": {
+              "value": 16.856470752094644
+            },
+            "realtime_speed_x": {
+              "value": 16.842706466393853
+            }
+          }
+        },
+        {
+          "engine": "gufo",
+          "run": "npu",
+          "params": {
+            "concurrency": 2,
+            "device": "NPU + CPU"
+          },
+          "status": "measured",
+          "metrics": {
+            "request_median_s": {
+              "value": 0.8912415329978103
+            },
+            "request_realtime_speed_x": {
+              "value": 11.220302947915433
+            },
+            "realtime_speed_x": {
+              "value": 16.821901797885698
+            }
+          }
+        },
+        {
+          "engine": "gufo",
+          "run": "npu",
+          "params": {
+            "concurrency": 4,
+            "device": "NPU + CPU"
+          },
+          "status": "measured",
+          "metrics": {
+            "request_median_s": {
+              "value": 1.4837206570009585
+            },
+            "request_realtime_speed_x": {
+              "value": 6.739813153382241
+            },
+            "realtime_speed_x": {
+              "value": 16.852658362325347
+            }
+          }
+        },
+        {
+          "engine": "gufo",
+          "run": "npu",
+          "params": {
+            "concurrency": 8,
+            "device": "NPU + CPU"
+          },
+          "status": "measured",
+          "metrics": {
+            "request_median_s": {
+              "value": 2.669757023497368
+            },
+            "request_realtime_speed_x": {
+              "value": 3.745659216170935
+            },
+            "realtime_speed_x": {
+              "value": 16.860364942564537
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "loading",
+      "title": "Model loading with page cache retained",
+      "axes": [
+        "model_variant",
+        "device"
+      ],
+      "metrics": [
+        "load_ready_s"
+      ],
+      "fixed": {},
+      "results": [
+        {
+          "engine": "gufo",
+          "run": "gpu",
+          "params": {
+            "model_variant": "default",
+            "device": "HIP"
+          },
+          "status": "measured",
+          "metrics": {
+            "load_ready_s": {
+              "value": 2.0973034420021577
+            }
+          }
+        },
+        {
+          "engine": "gufo",
+          "run": "npu",
+          "params": {
+            "model_variant": "default",
+            "device": "NPU + CPU"
+          },
+          "status": "measured",
+          "metrics": {
+            "load_ready_s": {
+              "value": 1.9593670000031125
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "memory",
+      "title": "Peak memory",
+      "axes": [
+        "workload",
+        "device"
+      ],
+      "metrics": [
+        "peak_resident_bytes",
+        "peak_device_memory_bytes"
+      ],
+      "fixed": {},
+      "results": [
+        {
+          "engine": "gufo",
+          "run": "gpu",
+          "params": {
+            "workload": "10 s clip",
+            "device": "HIP"
+          },
+          "status": "measured",
+          "metrics": {
+            "peak_resident_bytes": {
+              "value": 536322048
+            },
+            "peak_device_memory_bytes": {
+              "value": 78369419264
+            }
+          }
+        },
+        {
+          "engine": "gufo",
+          "run": "npu",
+          "params": {
+            "workload": "10 s clip",
+            "device": "NPU + CPU"
+          },
+          "status": "measured",
+          "metrics": {
+            "peak_resident_bytes": {
+              "value": 2101751808
+            },
+            "peak_device_memory_bytes": {
+              "value": null,
+              "status": "unsupported"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
