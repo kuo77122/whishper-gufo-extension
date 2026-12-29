@@ -873,3 +873,19 @@ python bench/build_encoder_cascade.py "$MLIR_AIR_SOURCE" "$CASCADE_DESIGNS" \
 | 跨窗（41.86 秒） | 2,317.6／2,327.6 | 1,488.0／1,491.2 | 1.56× |
 
 五段轉錄文字與段落數相同；30 秒及跨窗檔的對應時間戳最多相差 **20 ms**。逐筆結果位於本機 `air-cascade/provider-eval/paired.jsonl`。單層相對 L2 保留為診斷數據，轉錄品質以相同錄音的 WER／CER 判讀，不用 1% 單層誤差作驗收閘門。
+
+#### 完整 FLEURS 轉錄品質
+
+兩組各跑同一份固定版測試分割：英文 350 筆、華語 349 筆。每筆核對 encoder 與 decoder 的執行證據；兩組都使用相同的 Gufo CPU decoder。以 FLEURS 參考文字計算 WER／CER：
+
+| 指標 | CPU attention | Cascade | Cascade − CPU |
+| --- | ---: | ---: | ---: |
+| 英文 WER | 6.729% | 6.742% | +0.013 個百分點 |
+| 華語 CER | 7.867% | 7.899% | +0.032 個百分點 |
+| 華語 CER（OpenCC `t2s`） | 7.811% | 7.843% | +0.032 個百分點 |
+
+英文正規化文字有 14 筆改變，4 筆錯誤減少、4 筆增加；華語有 27 筆改變，11 筆減少、10 筆增加。華語最大單筆退步是 ID `1891`，47 個參考字中的編輯距離由 13 增到 18。兩語整體增幅皆小於既有 **0.5 個百分點**的品質容忍值；cascade 另對既有的 OpenAI FP32 完整結果跑 `fleurs.py compare`，兩語皆通過。這支持保留 cascade 為可選後端，不代表其他語言、收音條件或每一句都等效。
+
+重跑時以 `fleurs.py run --encoder-backend gufo-bfpgemm+cascade-attention --decoder-backend gufo-bfpgemm-prefill+cpu-vnni-decode` 收集結果，CPU 組的 encoder 改為 `gufo-bfpgemm+cpu-attention`。將兩份完整結果交給 `compare_fleurs_attention.py --locale LOCALE --tsv TEST_TSV --cpu CPU_JSON --cascade CASCADE_JSON`；華語加 `--converter` 指向讀寫標準輸入輸出的 `t2s` 轉換命令。逐筆資料在本機 `air-cascade/provider-eval/`。
+
+[MLIR-AIR FlashAttention 論文 §6.6 與 §7](https://arxiv.org/html/2609.21264v1#S6.SS6) 提供 XDNA2 資料搬運和輸入變異壓力測試的參考；其合成 QKV 的相關係數不是轉錄品質門檻。若要找出單筆退步的原因，優先用真實 Whisper QKV 找出對分數尺度特別敏感的層與 head。
