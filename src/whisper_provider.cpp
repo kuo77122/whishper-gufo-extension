@@ -365,9 +365,15 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
     const auto* pure_hip_option = ext::FindOption<bool>(options.provider_options, "--whisper-hip");
     const bool pure_hip = pure_hip_option && *pure_hip_option;
     const auto* encoder_option = ext::FindOption<std::string>(options.provider_options, "--whisper-encoder-attention");
+    const auto* short_option =
+        ext::FindOption<std::string>(options.provider_options, "--whisper-cascade-short-designs");
+    if (pure_hip && (hip_decoder || cpu_attention || override_dir || encoder_option || short_option))
+      throw std::invalid_argument("--whisper-hip cannot be combined with Whisper NPU or CPU options; remove them or omit --whisper-hip");
+    if (hip_decoder && cpu_attention)
+      throw std::invalid_argument("--whisper-hip-decoder cannot be combined with the Whisper CPU options");
     auto attention = EncoderAttention::kAmd;
     if (encoder_option) {
-      if (!cpu_decoder || pure_hip || hip_decoder)
+      if (!cpu_decoder || hip_decoder)
         throw std::invalid_argument("--whisper-encoder-attention requires --whisper-cpu-decoder");
       if (*encoder_option == "native") attention = EncoderAttention::kNative;
       else if (*encoder_option == "cascade") attention = EncoderAttention::kCascade;
@@ -375,21 +381,15 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
       else if (*encoder_option != "amd")
         throw std::invalid_argument("--whisper-encoder-attention must be amd, cpu, native or cascade");
     }
-    const auto* short_option =
-        ext::FindOption<std::string>(options.provider_options, "--whisper-cascade-short-designs");
     fs::path short_designs;
     if (short_option) {
-      if (attention != EncoderAttention::kCascade || !cpu_decoder || pure_hip || hip_decoder)
+      if (attention != EncoderAttention::kCascade)
         throw std::invalid_argument("--whisper-cascade-short-designs requires cascade attention and --whisper-cpu-decoder");
       short_designs = *short_option;
       for (const auto* asset : {ShortCascadeEncoderAttention::Image, ShortCascadeEncoderAttention::Schedule})
         if (short_designs.empty() || !fs::is_regular_file(short_designs / asset))
           throw std::runtime_error("missing short-window NPU asset " + (short_designs / asset).string());
     }
-    if (pure_hip && (hip_decoder || cpu_attention || override_dir))
-      throw std::invalid_argument("--whisper-hip cannot be combined with the Whisper NPU or CPU options");
-    if (hip_decoder && cpu_attention)
-      throw std::invalid_argument("--whisper-hip-decoder cannot be combined with the Whisper CPU options");
 #ifndef ENGINE_ENABLE_HIP
     if (hip_decoder || pure_hip)
       throw std::invalid_argument("Whisper HIP inference requires a HIP-enabled Gufo build");
@@ -405,7 +405,7 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
         require("encoder_attn.elf");
 #else
         throw std::invalid_argument(
-            "legacy AMD attention is unavailable in the module; use "
+            "legacy AMD attention requires a source build with XRT; use "
             "--whisper-cpu-decoder --whisper-encoder-attention cascade, or --whisper-hip");
 #endif
       } else if (attention == EncoderAttention::kNative) {

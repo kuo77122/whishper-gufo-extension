@@ -27,7 +27,7 @@
     "type": "string",
     "commands": ["serve asr", "transcribe"],
     "providers": ["whisper-large-v3-turbo"],
-    "help": "Use cascade for NPU+CPU. Modules do not support legacy amd attention; source builds still default to amd."
+    "help": "Requires --whisper-cpu-decoder: cascade is the qualified NPU+CPU recipe; cpu and native are experimental; amd is legacy source-build-only."
   }, {
     "name": "--whisper-cascade-short-designs",
     "type": "path",
@@ -41,23 +41,11 @@
     "providers": ["whisper-large-v3-turbo"],
     "help": "Generate model-native segment timestamps (default: text only)"
   }, {
-    "name": "--whisper-cpu-attention",
-    "type": "boolean",
-    "commands": ["serve asr", "transcribe"],
-    "providers": ["whisper-large-v3-turbo"],
-    "help": "Run decoder attention on CPU; keep the encoder and decoder matrix projections on NPU"
-  }, {
     "name": "--whisper-cpu-decoder",
     "type": "boolean",
     "commands": ["serve asr", "transcribe"],
     "providers": ["whisper-large-v3-turbo"],
-    "help": "Run token-by-token decoding on an AVX-512 VNNI CPU; keep the encoder and cross-K/V prefill on NPU"
-  }, {
-    "name": "--whisper-hip-decoder",
-    "type": "boolean",
-    "commands": ["serve asr", "transcribe"],
-    "providers": ["whisper-large-v3-turbo"],
-    "help": "Run token-by-token decoding on a gfx1151 GPU through HIP; keep the encoder and cross-K/V prefill on NPU"
+    "help": "Run token-by-token decoding on an AVX-512 VNNI CPU; select --whisper-encoder-attention cascade for the qualified NPU+CPU recipe"
   }, {
     "name": "--whisper-hip",
     "type": "boolean",
