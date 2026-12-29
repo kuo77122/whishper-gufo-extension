@@ -969,4 +969,12 @@ sh bench/run_encoder_block.sh "$GUFO_PORTABLE_DIR" "$BENCH_BUILD/encoder_block_w
 
 兩個 xclbin 的 kernel XML 完全相同，分割區宣告皆為從欄 0 起的八欄；啟動時載入的 PDI 內容不同（BFP 114,192 bytes；cascade 433,312 bytes）。因此同一份交易能在已由 cascade 初始化的上下文重播，卻不足以讓 BFP 初始狀態得到等效結果；這還不能定位遺漏了哪一步初始化。
 
-不把 warm switch 接進正式路徑。若續查，限定比較兩套映像的啟動配置與 `to_attn.txn` 的覆蓋範圍；修到逐值一致後，四層 P50 和 P95 都至少下降 10% 才排端到端驗收。使用前節命令，模式改成 `native-replay`。紀錄：本機 `cascade-warm/replay-{clean,drain}-*.log`。
+不把 warm switch 接進正式路徑。修到逐值一致後，四層 P50 和 P95 都至少下降 10% 才排端到端驗收。使用前節命令，模式改成 `native-replay`。紀錄：本機 `cascade-warm/replay-{clean,drain}-*.log`。
+
+#### 啟動配置對照：補齊 24 個鎖初值仍無法修復，封存 warm switch
+
+`bench/cascade_boot_compare.py` 依 PDI 建置順序讀取編譯器輸出的 `elfs`、`init`、`enable` CDO，套用 `to_attn.txn` 的寫入，再與 cascade 原生 CDO 的最終值比對。對 BFP 初始配置重播時，cascade 明確寫入的 102,648 個位址中，有 24 個不同：八欄各自第 3–5 列的核心 lock #4 是 `2`，而 cascade CDO 寫入 `0`。Cascade 在這 24 個 tile 沒有宣告 lock #4，交易產生器略過了這些未使用鎖的零值。
+
+探針的 `--lock-replay-output` 只接受這組已確認的差異，將相同的 24 筆清零寫入插在核心解除重設之前。靜態比對變為 **0／102,648**，但同一份固定 QKV 真機結果仍是：原生上下文重播 **6／6 逐值一致**；BFP 上下文首次切入或先執行 BFP 後切入 **9／9 不一致**（相對 L2 **9.80%–21.87%**）。這個靜態比對只涵蓋 cascade CDO 寫過的位址，不等於硬體狀態快照；未比較僅由 BFP 寫入的位址，也無法證明重設及 DMA 啟動順序等效。
+
+重跑時以 BFP 與 cascade 的編譯器 CDO 目錄和原始 `switch/to_attn.txn` 為輸入，使用 `--lock-replay-output` 把新交易寫到另一個 bundle；其他映像、指令及 `to_mm.txn` 不變。用 `native-replay`、`first` 和 `after-bfp` 比對。原始紀錄：本機 `cascade-warm/boot-diff.log` 與 `cascade-warm/lock-replay-vHkL/`。**階段結論：封存全八欄 warm switch，保留分離上下文；目前沒有可報的效能收益。**
