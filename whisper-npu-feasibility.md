@@ -857,3 +857,19 @@ python bench/build_encoder_cascade.py "$MLIR_AIR_SOURCE" "$CASCADE_DESIGNS" \
 ```
 
 原始量測在 `air-cascade/{verified-rebase,norm-*}/norm-*.log`。
+
+### Cascade 接回完整轉錄：同機 CPU attention 對照
+
+用 `--whisper-cpu-decoder --whisper-encoder-attention cascade` 選用實驗後端。`--whisper-npu-designs` 指向用 `rebase` 變體編譯、遮罩 36 個 padding key 的映像和指令檔。模型載入時用非零 padding V 驗證遮罩；無遮罩映像不會被接受。對照只把 `cascade` 改成 `cpu`，保留同一版 Gufo、權重、CPU decoder、語言和時間戳選項。未改預設後端。
+
+用 `bench/compare_npu_attention.py --cpu CPU_URL --cascade CASCADE_URL --rounds 10 --out paired.jsonl` 加上音檔路徑量兩個本機 HTTP 端點。同一音檔各暖機一次，交替送出 10 次請求，不含模型載入。時間包括特徵、完整 encoder、decoder 與 HTTP：
+
+| 音檔 | CPU attention P50／P95（ms） | Cascade P50／P95（ms） | P50 加速 |
+| --- | ---: | ---: | ---: |
+| 3 秒 | 969.5／1,006.1 | 559.1／559.9 | 1.73× |
+| 6.4 秒 | 1,014.4／1,029.0 | 599.9／602.9 | 1.69× |
+| JFK（11 秒） | 1,017.8／1,053.1 | 603.0／610.9 | 1.69× |
+| 30 秒 | 1,236.6／1,262.0 | 823.3／828.8 | 1.50× |
+| 跨窗（41.86 秒） | 2,317.6／2,327.6 | 1,488.0／1,491.2 | 1.56× |
+
+五段轉錄文字與段落數相同；30 秒及跨窗檔的對應時間戳最多相差 **20 ms**。逐筆結果位於本機 `air-cascade/provider-eval/paired.jsonl`。單層相對 L2 保留為診斷數據，轉錄品質以相同錄音的 WER／CER 判讀，不用 1% 單層誤差作驗收閘門。
