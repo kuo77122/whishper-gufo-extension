@@ -831,3 +831,29 @@ python bench/build_encoder_cascade.py "$MLIR_AIR_SOURCE" "$CASCADE_DESIGNS" \
 ```
 
 執行命令與前節相同。原始資料在 `air-cascade/scope-final-*/*.log`；轉錄後端和 1% 門檻不變。
+
+### FP32 分母與最後正規化不是主要剩餘誤差
+
+以兩處重縮放皆使用多項式的 cascade 為對照，固定 BFP16 矩陣乘法、BF16 `PV` 累加與 1,500-key 遮罩。第 20／27／29／30 層各量 20 次；另跑第 0 層。三個變體的第 0 層和非零 padding 遮罩皆通過，後四層仍未通過 1% 門檻。
+
+| 保持其他階段不變的改動 | 四層相對 L2 | 四層 P50 | 四層 P95 |
+| --- | ---: | ---: | ---: |
+| 兩處重縮放的對照 | 1.032–1.313% | 4.08–4.17 ms | 4.60–4.67 ms |
+| FP32 分母累加及跨核心傳輸，算倒數前轉回 BF16 | 1.048–1.345% | 4.13–4.20 ms | 4.65–4.69 ms |
+| 保留 BF16 分母，倒數用一次 FP32 Newton 修正 | 1.017–1.302% | 5.30–5.43 ms | 5.62–6.18 ms |
+| FP32 分母與倒數修正合用 | 1.020–1.324% | 5.24–5.49 ms | 5.67–6.14 ms |
+
+提高倒數精度在四層只改善 **0.011–0.015 個百分點**，P50 多付約 **1.2 ms**；分母累加改 FP32 並未改善這四層。不採用這兩項。下一個較有訊號的對照是保留約 4 ms 路徑，把**區塊內分數相減與縮放**改成 FP32，但仍用硬體 `exp2`，再與只換指數的結果比較。不要以單層相對 L2 取代端到端轉錄品質。
+
+以先前的 `REBASE_KERNEL` 重跑；最後一個參數選 `sum`、`reciprocal` 或 `both`：
+
+```sh
+python bench/cascade_norm_ablation.py \
+  "$MLIR_AIR_SOURCE/programming_examples/flash_attention/kernel_fusion_based/attn_npu2_seqfirst.py" \
+  "$REBASE_KERNEL" "$NORM_SOURCE_DIR" both
+python bench/build_encoder_cascade.py "$MLIR_AIR_SOURCE" "$CASCADE_DESIGNS" \
+  --valid-keys 1500 --kernel-source "$NORM_SOURCE_DIR/norm.cc" \
+  --graph-source "$NORM_SOURCE_DIR/norm.py"
+```
+
+原始量測在 `air-cascade/{verified-rebase,norm-*}/norm-*.log`。
