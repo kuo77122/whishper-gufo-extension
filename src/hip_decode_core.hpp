@@ -170,6 +170,13 @@ struct Norm {
 
 enum class Epilogue { Plain, Bias, Residual, Gelu };
 
+__device__ __forceinline__ float dot_q8x4(std::uint32_t pack,float4 value) {
+  float dot=fmaf(float(static_cast<std::int8_t>(pack)),value.x,0.0f);
+  dot=fmaf(float(static_cast<std::int8_t>(pack>>8)),value.y,dot);
+  dot=fmaf(float(static_cast<std::int8_t>(pack>>16)),value.z,dot);
+  return fmaf(float(static_cast<std::int8_t>(pack>>24)),value.w,dot);
+}
+
 template<Epilogue epilogue>
 __global__ void project_w8a32(const std::uint32_t* w,const float* ws,const float4* x,float* y,
                               int rows,int cols,const float* bias) {
@@ -179,13 +186,7 @@ __global__ void project_w8a32(const std::uint32_t* w,const float* ws,const float
   const auto* codes=w+static_cast<std::size_t>(row)*packed_cols;
   float sum=0;
   for(int i=lane;i<packed_cols;i+=32) {
-    const auto pack=codes[i];
-    const auto value=x[i];
-    float dot=fmaf(float(static_cast<std::int8_t>(pack)),value.x,0.0f);
-    dot=fmaf(float(static_cast<std::int8_t>(pack>>8)),value.y,dot);
-    dot=fmaf(float(static_cast<std::int8_t>(pack>>16)),value.z,dot);
-    dot=fmaf(float(static_cast<std::int8_t>(pack>>24)),value.w,dot);
-    sum=fmaf(dot,ws[row*blocks+i/8],sum);
+    sum=fmaf(dot_q8x4(codes[i],x[i]),ws[row*blocks+i/8],sum);
   }
   for(int step=16;step;step/=2)sum+=__shfl_down(sum,step,32);
   if(lane)return;
@@ -199,6 +200,33 @@ __global__ void project_w8a32(const std::uint32_t* w,const float* ws,const float
   } else {
     y[row]=sum;
   }
+}
+
+constexpr int kDownRowsPerBlock=2, kDownWavesPerRow=4;
+constexpr int kDownWaves=kDownRowsPerBlock*kDownWavesPerRow;
+
+// Four waves read contiguous parts of each row. Merge within the workgroup
+// and apply the residual once; no global partial-sum buffer or second launch.
+__global__ void project_down_split4(const std::uint32_t* weights,const float* scales,
+                                    const float4* x,float* y,const float* bias) {
+  constexpr int packs_per_split=F/(4*kDownWavesPerRow);
+  static_assert(W%kDownRowsPerBlock==0 && packs_per_split%32==0);
+  const int wave=threadIdx.x/32, lane=threadIdx.x%32, split=wave%kDownWavesPerRow;
+  const int row=blockIdx.x*kDownRowsPerBlock+wave/kDownWavesPerRow;
+  const auto* codes=weights+row*(F/4);
+  const auto* ws=scales+row*(F/32);
+  float sum=0.0f;
+  for(int i=split*packs_per_split+lane;i<(split+1)*packs_per_split;i+=32)
+    sum=fmaf(dot_q8x4(codes[i],x[i]),ws[i/8],sum);
+  for(int step=16;step;step/=2)sum+=__shfl_down(sum,step,32);
+
+  __shared__ float partial[kDownWaves];
+  if(!lane) partial[wave]=sum;
+  __syncthreads();
+  if(lane || split) return;
+  float total=partial[wave];
+  for(int i=1;i<kDownWavesPerRow;++i)total+=partial[wave+i];
+  y[row]+=bias[row]+total;
 }
 
 struct Matrix {
@@ -263,7 +291,10 @@ class ResidentDecoder {
     // Layer buffers are stable, and both the embedding and position arrive in
     // device memory before replay. The same graph serves every token/window.
     check(hipStreamBeginCapture(queue.stream, hipStreamCaptureModeThreadLocal));
-    LaunchKernels<true>();
+    // Split the bandwidth-limited large-v2 projection. Keep Turbo's smaller
+    // four-layer working set on the original path.
+    if (layers.size()==32) LaunchKernels<true,true>();
+    else LaunchKernels<true>();
     hipGraph_t graph{};
     const auto end = hipStreamEndCapture(queue.stream, &graph);
     const auto status = end == hipSuccess ? hipGraphInstantiate(&graph_, graph, nullptr, nullptr, 0) : end;
@@ -282,7 +313,7 @@ class ResidentDecoder {
   }
 
  private:
-  template<bool HeadMajor>
+  template<bool HeadMajor,bool SplitDown=false>
   void LaunchKernels() {
     const auto s=queue.stream;
     auto* x=token.ptr->hidden;
@@ -302,7 +333,13 @@ class ResidentDecoder {
       l.cross_out.run<Epilogue::Residual>(s,attn.ptr,x,l.cross_bias.ptr);
       l.ffn_norm.run(s,x,norm.ptr);
       l.up.run<Epilogue::Gelu>(s,norm.ptr,hidden.ptr,l.up_bias.ptr);
-      l.down.run<Epilogue::Residual>(s,hidden.ptr,x,l.down_bias.ptr);
+      if constexpr(SplitDown) {
+        project_down_split4<<<W/kDownRowsPerBlock,kDownWaves*32,0,s>>>(
+            reinterpret_cast<const std::uint32_t*>(l.down.w.ptr),l.down.scale.ptr,
+            reinterpret_cast<const float4*>(hidden.ptr),x,l.down_bias.ptr);
+      } else {
+        l.down.run<Epilogue::Residual>(s,hidden.ptr,x,l.down_bias.ptr);
+      }
     }
     final_norm.run(s,x,norm.ptr);
     vocab.run(s,norm.ptr,logits.ptr);
