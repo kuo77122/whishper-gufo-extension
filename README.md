@@ -37,9 +37,15 @@ See the [full benchmark table](docs/BENCHMARKS.md#accuracy-fleurs) for both erro
 
 ## Install
 
-Whisper Turbo is an out-of-tree community extension for **Gufo v0.45.0** (extension API `0.3.138`). [Registry PR #163](https://github.com/gufo-org/gufo-extension/pull/163) is pending; installation by registry name isn't available.
+Whisper Turbo 0.1.0 is available in the [Gufo extension registry](https://github.com/gufo-org/gufo-extension/blob/main/extensions/whisper_turbo.json). The reviewed release supports Whisper large-v3-turbo on Linux with **Gufo v0.45.0** (extension API `0.3.138`).
 
-Use the matching [extension SDK](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/extensions.md#what-a-module-build-needs) to install from the source repository at a full Git revision or from a local checkout:
+With the matching [extension SDK](https://github.com/gufo-org/gufo/blob/v0.45.0/docs/extensions.md#what-a-module-build-needs), install the reviewed release by name:
+
+```sh
+gufo extension install whisper_turbo@0.1.0
+```
+
+To install a different Git revision or a local checkout, use:
 
 ```sh
 gufo extension install "https://github.com/kuo77122/whisper-gufo-extension@${WHISPER_REVISION:?}"
