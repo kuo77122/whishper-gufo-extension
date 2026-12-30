@@ -34,29 +34,31 @@ void Rejects(Function&& call, std::string_view message) {
 
 void Audio() {
   std::array<float, 160> short_clip{};
-  const auto subframe = ComputeLogMel(std::span(short_clip).first(159));
+  const auto subframe = ComputeLogMel(std::span(short_clip).first(159), 128);
   Require(subframe.frames == 0 && subframe.values.empty(), "a partial hop emitted a frame");
-  const auto silent = ComputeLogMel(short_clip);
+  const auto silent = ComputeLogMel(short_clip, 128);
   Require(silent.frames == 1 && silent.values.size() == 128 &&
               std::ranges::all_of(silent.values, [](float x) { return x == -1.5f; }),
           "silence did not produce one floor-valued mel frame");
   for (float bad : {std::numeric_limits<float>::quiet_NaN(),
                     std::numeric_limits<float>::infinity()}) {
     short_clip.back() = bad;
-    Rejects<std::invalid_argument>([&] { ComputeLogMel(short_clip); }, "finite samples");
+    Rejects<std::invalid_argument>([&] { ComputeLogMel(short_clip, 128); }, "finite samples");
   }
 
   std::vector<float> tone(160 * 97 + 31);
   for (std::size_t i = 0; i < tone.size(); ++i)
     tone[i] = static_cast<float>(0.5 * std::sin(2 * std::numbers::pi * (i % 16) / 16));
-  const auto mel = ComputeLogMel(tone);
-  Require(mel.frames == 97 && mel.values.size() == 97 * 128, "tail padding leaked into mel output");
-  for (auto frame : {2, 32, 64, 90}) {
-    const auto bands = std::span(mel.values).subspan(frame * 128, 128);
-    const auto peak = std::ranges::max_element(bands);
-    const auto band = peak - bands.begin();
-    Require(band >= 40 && band <= 44 && *peak - bands[100] > 1.5f,
-            "a 1 kHz tone did not concentrate around the 1 kHz mel filters");
+  for (const int count : {80, 128}) {
+    const auto mel = ComputeLogMel(tone, count);
+    Require(mel.frames == 97 && mel.values.size() == 97 * count, "tail padding leaked into mel output");
+    for (auto frame : {2, 32, 64, 90}) {
+      const auto bands = std::span(mel.values).subspan(frame * count, count);
+      const auto peak = std::ranges::max_element(bands);
+      const auto expected = (count + 1) * 15 / 45 - 1;
+      Require(std::abs((peak - bands.begin()) - expected) <= 2 && *peak - bands.back() > 1.5f,
+              "a 1 kHz tone did not concentrate around the 1 kHz mel filters");
+    }
   }
 }
 
@@ -96,15 +98,20 @@ void Text(const Tokenizer& tokenizer) {
           "user prompt text was interpreted as a control token");
 }
 
-void Decode(const DecodePolicy& policy) {
-  Script plain{.rows = {{{'!', 20}, {kTime, 19}, {kHi, 15}}}, .trigger = kNoTime};
+void Decode(const DecodePolicy& policy, std::uint32_t vocab) {
+  const auto shift = kVocab - vocab;
+  const auto first_time = kTime - shift;
+  const auto EmptyLogits = [vocab] { return std::vector<float>(vocab, -100.0f); };
+  Script plain{.logits = EmptyLogits(), .rows = {{{'!', 20}, {first_time, 19}, {kHi, 15}}},
+               .trigger = kNoTime - shift};
   const auto text = policy.Run(std::ref(plain), "", "", 3);
   Require(text.language == "ja" && text.text == "hi" && text.segments.empty() && text.ended,
           "text-only decode lost language detection, first-token suppression, or EOS handling");
 
-  Script timed{.rows = {{{kTime + 51, 25}, {kTime + 3, 15}}, {{kHi, 15}},
-                       {{kTime + 70, 25}, {kTime + 2, 20}, {kTime + 6, 15}},
-                       {{kTime + 6, 15}}, {{'x', 15}}}, .trigger = kTranscribe};
+  Script timed{.logits = EmptyLogits(),
+               .rows = {{{first_time + 51, 25}, {first_time + 3, 15}}, {{kHi, 15}},
+                        {{first_time + 70, 25}, {first_time + 2, 20}, {first_time + 6, 15}},
+                        {{first_time + 6, 15}}, {{'x', 15}}}, .trigger = kTranscribe - shift};
   const auto truncated = policy.Run(std::ref(timed), "en", "", 5, 120);
   Require(!truncated.ended && truncated.advance_frames == 12 && truncated.text == "hi",
           "unfinished text was published or the next window would skip the suffix");
@@ -125,12 +132,17 @@ int main(int argc, char** argv) {
     const std::filesystem::path fixture = argv[1];
     Audio();
     std::cout << "PASS: audio framing, silence, non-finite input, and tone\n";
-    const Tokenizer tokenizer(fixture / "vocab.json", fixture / "merges.txt");
+    const Tokenizer tokenizer(fixture / "vocab.json", fixture / "merges.txt", kVocab);
     Text(tokenizer);
     std::cout << "PASS: byte-level BPE, UTF-8, and literal controls\n";
-    Decode(DecodePolicy(tokenizer, fixture / "generation_config.json"));
-    Rejects<std::runtime_error>([&] { DecodePolicy invalid(tokenizer, fixture / "bad_config.json"); },
+    Decode(DecodePolicy(tokenizer, fixture / "generation_config.json", kVocab), kVocab);
+    Rejects<std::runtime_error>([&] { DecodePolicy invalid(tokenizer, fixture / "bad_config.json", kVocab); },
                                 "invalid language token");
+    const auto v2 = fixture / "v2";
+    const Tokenizer large_v2(v2 / "vocab.json", v2 / "merges.txt", kVocab - 1);
+    Decode(DecodePolicy(large_v2, v2 / "generation_config.json", kVocab - 1), kVocab - 1);
+    Rejects<std::runtime_error>(
+        [&] { DecodePolicy invalid(large_v2, v2 / "generation_config.json", kVocab); }, "generation config");
     std::cout << "PASS: decode, timestamp bounds, unfinished suffix, and validation\n";
   } catch (const std::exception& error) {
     std::cerr << "FAIL: " << error.what() << '\n';

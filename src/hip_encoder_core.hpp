@@ -125,10 +125,16 @@ __global__ void gelu_bf16(const float* x,const float* bias,std::uint16_t* y) {
   const int i=blockIdx.x*blockDim.x+threadIdx.x;
   if(i<R*F){const float v=x[i]+bias[i%F]; y[i]=bf16(0.5f*v*(1.0f+erff(v*0.7071067811865476f)));}
 }
-constexpr int frames=3000,mel=128;
-__global__ void cross_bias(float* cache,const float* bias) {
+constexpr int frames=3000;
+// Convert [frame, K/V, head, channel] to [head, K/V, frame, channel]
+// so successive decoder reads of a single head stay contiguous.
+__global__ void pack_cross(const float* source,const float* bias,float* cache) {
   const int i=blockIdx.x*blockDim.x+threadIdx.x;
-  if(i<R*W)cache[i/W*(2*W)+W+i%W]+=bias[i%W];
+  if(i>=R*W)return;
+  const int row=i/W, col=i%W;
+  const int from=row*2*W+col, to=(col/D*2*R+row)*D+col%D;
+  cache[to]=source[from];
+  cache[to+R*D]=source[from+W]+bias[col];
 }
 constexpr auto grid=[](int n){return (n+255)/256;};
 __global__ void gather(const float* input,int in_rows,int in_cols,int stride,std::uint16_t* x) {
@@ -195,21 +201,21 @@ struct EncoderLayer {
 
 class ResidentEncoder {
  public:
-  explicit ResidentEncoder(Weights& source)
-      : conv1_(source, "model.encoder.conv1", mel),
+  explicit ResidentEncoder(Weights& source, int mel_bins)
+      : mel_bins_(mel_bins), conv1_(source, "model.encoder.conv1", mel_bins),
         conv2_(source, "model.encoder.conv2", W),
-        final_(source, "model.encoder.layer_norm") {
+        final_(source, "model.encoder.layer_norm"), audio_(frames*mel_bins) {
     positions_.load(source.Read("model.encoder.embed_positions.weight", {R, W}).data(), R*W);
     for (std::size_t i = 0; i < layers_.size(); ++i)
       layers_[i] = std::make_unique<EncoderLayer>(source, "model.encoder.layers." + std::to_string(i) + ".");
   }
 
   void Encode(std::span<const float> window, Bf16Gemm& gemm, hipStream_t stream) {
-    if (window.size() != frames*mel)
-      throw std::invalid_argument("Whisper encoder requires one [3000,128] log-mel window");
+    if (window.size() != std::size_t(frames)*mel_bins_)
+      throw std::invalid_argument("Whisper encoder requires one [3000,mel_bins] log-mel window");
     check(hipMemcpyAsync(audio_.ptr, window.data(), window.size_bytes(), hipMemcpyHostToDevice, stream));
-    gather<<<grid(frames*3*mel),256,0,stream>>>(audio_.ptr,frames,mel,1,columns_.ptr);
-    gemm.Run(conv1_.matrix.ptr,columns_.ptr,conv_.ptr,frames,W,mel*3,stream);
+    gather<<<grid(frames*3*mel_bins_),256,0,stream>>>(audio_.ptr,frames,mel_bins_,1,columns_.ptr);
+    gemm.Run(conv1_.matrix.ptr,columns_.ptr,conv_.ptr,frames,W,mel_bins_*3,stream);
     conv_epilogue<<<grid(frames*W),256,0,stream>>>(conv_.ptr,conv1_.bias.ptr,nullptr,frames*W);
     gather<<<grid(R*3*W),256,0,stream>>>(conv_.ptr,frames,W,2,columns_.ptr);
     auto* x = x_.ptr;
@@ -239,10 +245,11 @@ class ResidentEncoder {
   const float* Output() const { return output_.ptr; }
 
  private:
+  int mel_bins_;
   Conv conv1_, conv2_;
   NormWeights final_;
   std::array<std::unique_ptr<EncoderLayer>, 32> layers_;
-  Device<float> audio_{frames*mel},conv_{frames*W},positions_{R*W},x_{R*W},y_{R*W},output_{R*W},
+  Device<float> audio_,conv_{frames*W},positions_{R*W},x_{R*W},y_{R*W},output_{R*W},
                 state_{R*W},projected_{R*F},qkv_{R*3*W},attn_{R*W};
   Device<std::uint16_t> columns_{R*3*W},input_{R*W},hidden_{R*F},q_{R*W},k_{R*W},v_{R*W};
 };

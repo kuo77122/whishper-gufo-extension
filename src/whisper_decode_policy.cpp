@@ -14,9 +14,9 @@
 
 namespace whisper_turbo {
 namespace {
-std::uint32_t Control(const Tokenizer& tokenizer, std::string_view name) {
+std::uint32_t Control(const Tokenizer& tokenizer, std::string_view name, std::size_t vocab_size) {
   const auto id = tokenizer.TokenId(name);
-  if (!id || *id >= Decoder::kVocab)
+  if (!id || *id >= vocab_size)
     throw std::runtime_error("missing Whisper control token " + std::string(name));
   return *id;
 }
@@ -35,20 +35,21 @@ void LoadSuppression(const gufo::json::Value& config, const char* key,
 }
 }  // namespace
 
-DecodePolicy::DecodePolicy(const Tokenizer& tokenizer, const std::filesystem::path& path)
-    : tokenizer_(tokenizer), start_(Control(tokenizer, "<|startoftranscript|>")),
-      end_(Control(tokenizer, "<|endoftext|>")), transcribe_(Control(tokenizer, "<|transcribe|>")),
-      no_times_(Control(tokenizer, "<|notimestamps|>")), previous_(Control(tokenizer, "<|startofprev|>")),
-      first_time_(Control(tokenizer, "<|0.00|>")),
-      suppress_(Decoder::kVocab), suppress_first_(Decoder::kVocab) {
+DecodePolicy::DecodePolicy(const Tokenizer& tokenizer, const std::filesystem::path& path,
+                           std::size_t vocab_size)
+    : tokenizer_(tokenizer), start_(Control(tokenizer, "<|startoftranscript|>", vocab_size)),
+      end_(Control(tokenizer, "<|endoftext|>", vocab_size)), transcribe_(Control(tokenizer, "<|transcribe|>", vocab_size)),
+      no_times_(Control(tokenizer, "<|notimestamps|>", vocab_size)), previous_(Control(tokenizer, "<|startofprev|>", vocab_size)),
+      first_time_(Control(tokenizer, "<|0.00|>", vocab_size)),
+      suppress_(vocab_size), suppress_first_(vocab_size) {
   std::ifstream file(path, std::ios::binary);
   if (!file) throw std::runtime_error("cannot open " + path.string());
   const std::string data{std::istreambuf_iterator<char>(file), {}};
   const auto config = gufo::json::parse(data);
   if (config.member_size("max_length") != Decoder::kPositions ||
       config.member_size("eos_token_id") != end_ ||
-      config.member_size("no_timestamps_token_id") != no_times_ || first_time_ + 1501 != Decoder::kVocab)
-    throw std::runtime_error("generation config does not match Whisper large-v3-turbo");
+      config.member_size("no_timestamps_token_id") != no_times_ || first_time_ + 1501 != vocab_size)
+    throw std::runtime_error("generation config does not match Whisper vocabulary");
   LoadSuppression(config, "suppress_tokens", suppress_);
   LoadSuppression(config, "begin_suppress_tokens", suppress_first_);
   const auto* languages = config.find("lang_to_id");
@@ -56,7 +57,7 @@ DecodePolicy::DecodePolicy(const Tokenizer& tokenizer, const std::filesystem::pa
     throw std::runtime_error("Whisper generation config lacks language IDs");
   for (const auto& [name, value] : languages->members()) {
     if (!name.starts_with("<|") || !name.ends_with("|>") || name.size() <= 4 ||
-        value.as_size(Decoder::kVocab) != Control(tokenizer, name))
+        value.as_size(vocab_size) != Control(tokenizer, name, vocab_size))
       throw std::runtime_error("invalid language token in Whisper generation config");
     languages_.emplace_back(name.substr(2, name.size() - 4), static_cast<std::uint32_t>(value.as_size()));
   }

@@ -13,7 +13,7 @@ class Weights;
 class HipDecoder {
  public:
   HipDecoder(gufo::npu::Device& device, Weights& weights);
-  explicit HipDecoder(Weights& weights);
+  HipDecoder(Weights& weights, int mel_bins, int decoder_layers, int vocab_size);
   ~HipDecoder();
   void Prepare(std::span<const float> encoder);
   void Encode(std::span<const float> window);

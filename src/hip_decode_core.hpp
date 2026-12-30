@@ -11,6 +11,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace whisper_turbo::hip_decode {
 void check(hipError_t err) {
@@ -53,40 +54,65 @@ __global__ void layer_norm(const float* x,const float* scale,const float* bias,f
   for(int i=lane;i<W;i+=32)y[i]=(x[i]-mean)*inv*scale[i]+bias[i];
 }
 
-__global__ void update_self(float* qkv,const float* bias,float* cache,int pos) {
+struct TokenInput {
+  float hidden[W];
+  int position;
+};
+
+__global__ void update_self(float* qkv,const float* bias,float* cache,const int* pos) {
   const int i=blockIdx.x*blockDim.x+threadIdx.x;
   if (i>=2*W) return;
   if(i<W) qkv[i]+=bias[i];
-  cache[pos*2*W+i]=qkv[W+i]+bias[W+i];
-}
-
-__global__ void bias_gelu(float* x,const float* bias) {
-  const int i=blockIdx.x*blockDim.x+threadIdx.x;
-  if(i<F) {const float v=x[i]+bias[i]; x[i]=0.5f*v*(1.0f+erff(v*0.7071067811865476f));}
-}
-
-__global__ void add_bias(float* x,const float* a,const float* bias) {
-  const int i=blockIdx.x*blockDim.x+threadIdx.x;
-  if(i<W)x[i]+=bias[i]+(a?a[i]:0.0f);
+  cache[*pos*2*W+i]=qkv[W+i]+bias[W+i];
 }
 
 inline constexpr int kCrossChunk = 256;
 inline constexpr int kCrossSplits = (CROSS + kCrossChunk - 1) / kCrossChunk;
 inline constexpr int kPartialStride = D + 2;
 
-template<bool Split> __global__ void attention(const float* q,const float* cache,int keys,float* output) {
-  constexpr int block=256;
-  __shared__ float tmp[block];
+template<bool Max> __device__ float combine(float a,float b) {
+  if constexpr(Max) return fmaxf(a,b);
+  else return a+b;
+}
+
+template<bool Max> __device__ float reduce_attention(float value,float* tmp,float& result) {
+  const int t=threadIdx.x;
+  tmp[t]=value;
+  __syncthreads();
+  if(t<32) {
+    // Preserve the original stride-128, -64 and -32 tree before the
+    // final wave-local reductions, without barriers between those stages.
+    const float a=combine<Max>(tmp[t],tmp[t+128]);
+    const float b=combine<Max>(tmp[t+64],tmp[t+192]);
+    const float c=combine<Max>(tmp[t+32],tmp[t+160]);
+    const float d=combine<Max>(tmp[t+96],tmp[t+224]);
+    value=combine<Max>(combine<Max>(a,b),combine<Max>(c,d));
+    for(int step=16;step;step/=2)
+      value=combine<Max>(value,__shfl_down(value,step,32));
+    if(t==0) result=value;
+  }
+  __syncthreads();
+  return result;
+}
+
+template<bool Split,bool HeadMajor=false>
+__global__ void attention(const float* q,const float* cache,const int* pos,float* output) {
+  constexpr int block=256, stride=HeadMajor ? D : 2*W;
+  __shared__ float tmp[block], peak, mass;
   __shared__ float scores[Split ? kCrossChunk : MAX_POS];
   const int t=threadIdx.x, lane=t%32, wave=t/32, head=blockIdx.x*D;
-  if constexpr (Split) {
-    const int first = blockIdx.y * kCrossChunk;
-    cache += first * 2 * W;
-    keys = min(keys - first, kCrossChunk);
+  int keys, first=0;
+  if constexpr(Split) {
+    first=blockIdx.y*kCrossChunk;
+    keys=min(CROSS-first,kCrossChunk);
+  } else {
+    keys=*pos+1;
   }
+  const auto* kbase=cache+first*stride+(HeadMajor ? 2*CROSS*head : head);
+  const auto* vbase=kbase+(HeadMajor ? CROSS*D : W);
   const float q0 = q[head+lane], q1 = q[head+lane+32];
   for(int k=wave;k<keys;k+=block/32) {
-    const auto* key=cache+k*2*W+head;
+    const auto* key=kbase+k*stride;
     float dot=fmaf(q0,key[lane],q1*key[lane+32]);
     for(int step=16;step;step/=2) dot+=__shfl_down(dot,step,32);
     if(lane==0)scores[k]=dot*0.125f;
@@ -94,34 +120,22 @@ template<bool Split> __global__ void attention(const float* q,const float* cache
   __syncthreads();
   float maximum=-INFINITY;
   for(int k=t;k<keys;k+=block)maximum=fmaxf(maximum,scores[k]);
-  tmp[t]=maximum;
-  __syncthreads();
-  for(int step=block/2;step;step/=2) {
-    if(t<step)tmp[t]=fmaxf(tmp[t],tmp[t+step]);
-    __syncthreads();
-  }
-  maximum=tmp[0];
-  __syncthreads();
+  maximum=reduce_attention<true>(maximum,tmp,peak);
   float sum=0;
   for(int k=t;k<keys;k+=block) {const float value=expf(scores[k]-maximum);scores[k]=value;sum+=value;}
-  tmp[t]=sum;
-  __syncthreads();
-  for(int step=block/2;step;step/=2) {
-    if(t<step)tmp[t]+=tmp[t+step];
-    __syncthreads();
-  }
+  sum=reduce_attention<false>(sum,tmp,mass);
   if(t<D) {
     float out=0;
-    for(int k=0;k<keys;++k)out=fmaf(scores[k],cache[k*2*W+W+head+t],out);
+    for(int k=0;k<keys;++k)out=fmaf(scores[k],vbase[k*stride+t],out);
     if constexpr (Split) {
       const auto offset = (blockIdx.x * kCrossSplits + blockIdx.y) * kPartialStride;
       output[offset+t] = out;
       if (t == 0) {
         output[offset+D] = maximum;
-        output[offset+D+1] = tmp[0];
+        output[offset+D+1] = sum;
       }
     } else {
-      output[head+t]=out/tmp[0];
+      output[head+t]=out/sum;
     }
   }
 }
@@ -154,19 +168,37 @@ struct Norm {
   }
 };
 
-__global__ void project_w8a32(const std::int8_t* w,const float* ws,const float* x,float* y,int rows,int cols) {
+enum class Epilogue { Plain, Bias, Residual, Gelu };
+
+template<Epilogue epilogue>
+__global__ void project_w8a32(const std::uint32_t* w,const float* ws,const float4* x,float* y,
+                              int rows,int cols,const float* bias) {
   const int row=blockIdx.x*(blockDim.x/32)+threadIdx.x/32;
   if(row>=rows)return;
-  const int lane=threadIdx.x%32, blocks=cols/32;
-  const auto* codes=w+static_cast<std::size_t>(row)*cols;
+  const int lane=threadIdx.x%32, packed_cols=cols/4, blocks=cols/32;
+  const auto* codes=w+static_cast<std::size_t>(row)*packed_cols;
   float sum=0;
-  for(int i=4*lane;i<cols;i+=128) {
-    float dot=0;
-    for(int j=0;j<4;++j)dot=fmaf(float(codes[i+j]),x[i+j],dot);
-    sum=fmaf(dot,ws[row*blocks+i/32],sum);
+  for(int i=lane;i<packed_cols;i+=32) {
+    const auto pack=codes[i];
+    const auto value=x[i];
+    float dot=fmaf(float(static_cast<std::int8_t>(pack)),value.x,0.0f);
+    dot=fmaf(float(static_cast<std::int8_t>(pack>>8)),value.y,dot);
+    dot=fmaf(float(static_cast<std::int8_t>(pack>>16)),value.z,dot);
+    dot=fmaf(float(static_cast<std::int8_t>(pack>>24)),value.w,dot);
+    sum=fmaf(dot,ws[row*blocks+i/8],sum);
   }
   for(int step=16;step;step/=2)sum+=__shfl_down(sum,step,32);
-  if(!lane)y[row]=sum;
+  if(lane)return;
+  if constexpr(epilogue==Epilogue::Residual) {
+    y[row]+=bias[row]+sum;
+  } else if constexpr(epilogue==Epilogue::Gelu) {
+    const float v=sum+bias[row];
+    y[row]=0.5f*v*(1.0f+erff(v*0.7071067811865476f));
+  } else if constexpr(epilogue==Epilogue::Bias) {
+    y[row]=sum+(bias[row]+0.0f);
+  } else {
+    y[row]=sum;
+  }
 }
 
 struct Matrix {
@@ -180,8 +212,10 @@ struct Matrix {
   int Upload(int,int,std::span<const std::int8_t> codes,std::span<const float> scales) {
     w.load(codes.data(),codes.size());scale.load(scales.data(),scales.size()); return 0;
   }
-  void run(hipStream_t s, const float* x, float* y) const {
-    project_w8a32<<<(rows+7)/8,256,0,s>>>(w.ptr,scale.ptr,x,y,rows,cols);
+  template<Epilogue epilogue=Epilogue::Plain>
+  void run(hipStream_t s, const float* x, float* y, const float* bias=nullptr) const {
+    project_w8a32<epilogue><<<(rows+7)/8,256,0,s>>>(
+        reinterpret_cast<const std::uint32_t*>(w.ptr),scale.ptr,reinterpret_cast<const float4*>(x),y,rows,cols,bias);
   }
 };
 
@@ -205,51 +239,75 @@ struct Layer {
   }
 };
 
-struct ResidentDecoder {
+class ResidentDecoder {
+ public:
   Stream queue;
-  std::array<std::unique_ptr<Layer>, 4> layers;
+  std::vector<std::unique_ptr<Layer>> layers;
   Norm final_norm;
   Matrix vocab;
-  Device<float> x{W},tmp{W},norm{W},qkv{3*W},attn{W},hidden{F},logits{VOCAB},
+  Device<TokenInput> token{1};
+  Device<float> norm{W},qkv{3*W},attn{W},hidden{F},logits,
                 cross_partial{HEADS * kCrossSplits * kPartialStride};
   template<class Source>
-  explicit ResidentDecoder(Source from)
-      : queue((RequireDevice(), Stream{})), final_norm(from, "final_norm"),
-        vocab(from("token_w", VOCAB, W), VOCAB, W) {}
+  explicit ResidentDecoder(Source from, int layer_count, int vocab_size)
+      : queue((RequireDevice(), Stream{})), layers(layer_count), final_norm(from, "final_norm"),
+        vocab(from("token_w", vocab_size, W), vocab_size, W), logits(vocab_size) {}
   template<class Source>
   void LoadLayer(int layer, Source from) { layers.at(layer) = std::make_unique<Layer>(from); }
   void SetCross(int layer, std::span<const float> cache) {
     layers.at(layer)->cross.load(cache.data(), cache.size());
   }
-  void Step(const float* input, hipMemcpyKind input_kind, int pos, float* output) {
+  ~ResidentDecoder() { if (graph_) (void)hipGraphExecDestroy(graph_); }
+
+  void CaptureGraph() {
+    // Layer buffers are stable, and both the embedding and position arrive in
+    // device memory before replay. The same graph serves every token/window.
+    check(hipStreamBeginCapture(queue.stream, hipStreamCaptureModeThreadLocal));
+    LaunchKernels<true>();
+    hipGraph_t graph{};
+    const auto end = hipStreamEndCapture(queue.stream, &graph);
+    const auto status = end == hipSuccess ? hipGraphInstantiate(&graph_, graph, nullptr, nullptr, 0) : end;
+    if (graph) (void)hipGraphDestroy(graph);
+    check(status);
+  }
+
+  void Step(const TokenInput& input, float* output) {
     const auto s=queue.stream;
-    check(hipMemcpyAsync(x.ptr,input,W*sizeof(float),input_kind,s));
-    for(const auto& layer:layers) {
-      const auto& l=*layer;
-      l.self_norm.run(s,x.ptr,norm.ptr);
-      l.qkv.run(s,norm.ptr,qkv.ptr);
-      update_self<<<10,256,0,s>>>(qkv.ptr,l.qkv_bias.ptr,l.self.ptr,pos);
-      attention<false><<<HEADS,256,0,s>>>(qkv.ptr,l.self.ptr,pos+1,attn.ptr);
-      l.self_out.run(s,attn.ptr,tmp.ptr);
-      add_bias<<<5,256,0,s>>>(x.ptr,tmp.ptr,l.self_bias.ptr);
-      l.cross_norm.run(s,x.ptr,norm.ptr);
-      l.cross_q.run(s,norm.ptr,qkv.ptr);
-      add_bias<<<5,256,0,s>>>(qkv.ptr,nullptr,l.query_bias.ptr);
-      attention<true><<<dim3(HEADS,kCrossSplits),256,0,s>>>(qkv.ptr,l.cross.ptr,CROSS,cross_partial.ptr);
-      merge_cross<<<HEADS,D,0,s>>>(cross_partial.ptr,attn.ptr);
-      l.cross_out.run(s,attn.ptr,tmp.ptr);
-      add_bias<<<5,256,0,s>>>(x.ptr,tmp.ptr,l.cross_bias.ptr);
-      l.ffn_norm.run(s,x.ptr,norm.ptr);
-      l.up.run(s,norm.ptr,hidden.ptr);
-      bias_gelu<<<20,256,0,s>>>(hidden.ptr,l.up_bias.ptr);
-      l.down.run(s,hidden.ptr,tmp.ptr);
-      add_bias<<<5,256,0,s>>>(x.ptr,tmp.ptr,l.down_bias.ptr);
-    }
-    final_norm.run(s,x.ptr,norm.ptr);
-    vocab.run(s,norm.ptr,logits.ptr);
+    check(hipMemcpyAsync(token.ptr,&input,sizeof(input),hipMemcpyHostToDevice,s));
+    if (graph_) check(hipGraphLaunch(graph_,s));
+    else LaunchKernels<false>();
     check(hipGetLastError());
-    check(hipMemcpyAsync(output,logits.ptr,VOCAB*sizeof(float),hipMemcpyDeviceToHost,s));
+    check(hipMemcpyAsync(output,logits.ptr,vocab.rows*sizeof(float),hipMemcpyDeviceToHost,s));
     check(hipStreamSynchronize(s));
   }
+
+ private:
+  template<bool HeadMajor>
+  void LaunchKernels() {
+    const auto s=queue.stream;
+    auto* x=token.ptr->hidden;
+    const auto* pos=&token.ptr->position;
+    for(const auto& layer:layers) {
+      const auto& l=*layer;
+      l.self_norm.run(s,x,norm.ptr);
+      l.qkv.run(s,norm.ptr,qkv.ptr);
+      update_self<<<10,256,0,s>>>(qkv.ptr,l.qkv_bias.ptr,l.self.ptr,pos);
+      attention<false><<<HEADS,256,0,s>>>(qkv.ptr,l.self.ptr,pos,attn.ptr);
+      l.self_out.run<Epilogue::Residual>(s,attn.ptr,x,l.self_bias.ptr);
+      l.cross_norm.run(s,x,norm.ptr);
+      l.cross_q.run<Epilogue::Bias>(s,norm.ptr,qkv.ptr,l.query_bias.ptr);
+      attention<true,HeadMajor><<<dim3(HEADS,kCrossSplits),256,0,s>>>(
+          qkv.ptr,l.cross.ptr,nullptr,cross_partial.ptr);
+      merge_cross<<<HEADS,D,0,s>>>(cross_partial.ptr,attn.ptr);
+      l.cross_out.run<Epilogue::Residual>(s,attn.ptr,x,l.cross_bias.ptr);
+      l.ffn_norm.run(s,x,norm.ptr);
+      l.up.run<Epilogue::Gelu>(s,norm.ptr,hidden.ptr,l.up_bias.ptr);
+      l.down.run<Epilogue::Residual>(s,hidden.ptr,x,l.down_bias.ptr);
+    }
+    final_norm.run(s,x,norm.ptr);
+    vocab.run(s,norm.ptr,logits.ptr);
+  }
+
+  hipGraphExec_t graph_{};
 };
 }  // namespace whisper_turbo::hip_decode

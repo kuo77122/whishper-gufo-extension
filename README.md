@@ -4,7 +4,7 @@
 
 **Transcribe audio on AMD Strix Halo with NPU + CPU or HIP**
 
-Run OpenAI Whisper large-v3-turbo with the Gufo CLI or its OpenAI-compatible transcription endpoint.
+Run OpenAI Whisper large-v3-turbo or large-v2 with the Gufo CLI or its OpenAI-compatible transcription endpoint. Large-v2 runs on HIP only.
 
 </div>
 
@@ -69,7 +69,9 @@ build/whisper/gufo transcribe "${AUDIO_FILE:?}" --model "${WHISPER_MODEL_DIR:?}"
   --whisper-hip --whisper-timestamps --format json
 ```
 
-**NPU + CPU (leaves the iGPU available):** Set `WHISPER_CASCADE_DIR` to the directory built below.
+For `whisper-large-v2`, download its six files listed in [models.lock.json](models.lock.json) from the [pinned large-v2 checkpoint](https://huggingface.co/openai/whisper-large-v2/tree/ae4642769ce2ad8fc292556ccea8e901f1530655) (6.2 GB). Point `WHISPER_MODEL_DIR` there and run the same HIP command. Large-v2 requires `--whisper-hip` and does not use NPU designs.
+
+**NPU + CPU, large-v3-turbo only (leaves the iGPU available):** Set `WHISPER_CASCADE_DIR` to the directory built below.
 
 ```sh
 build/whisper/gufo transcribe "${AUDIO_FILE:?}" --model "${WHISPER_MODEL_DIR:?}" \

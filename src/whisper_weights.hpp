@@ -25,7 +25,7 @@ class Weights {
  private:
   const gufo::safetensors::Tensor& Find(std::string_view name,
                                        std::initializer_list<std::uint64_t> shape) const;
-  void ReadAt(std::uint64_t offset, std::span<float> values);
+  void ReadAt(gufo::safetensors::Dtype dtype, std::uint64_t offset, std::span<float> values);
 
   std::ifstream file_;
   gufo::safetensors::Header header_;

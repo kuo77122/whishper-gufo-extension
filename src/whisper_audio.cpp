@@ -17,7 +17,7 @@ constexpr std::size_t kWindow = 400;
 constexpr std::size_t kHalf = kWindow / 2;
 constexpr std::size_t kHop = 160;
 constexpr std::size_t kBins = kHalf + 1;
-constexpr std::size_t kBands = 128;
+constexpr std::size_t kMaxBands = 128;
 constexpr float kLogFloor = -10.0f;
 constexpr std::size_t kFrameGrain = 32;
 constexpr std::array<std::size_t, 6> kRadices{2, 2, 2, 2, 5, 5};
@@ -34,11 +34,12 @@ struct Tables {
   std::array<float, kWindow> hann;
   Spectrum roots;
   std::array<std::size_t, kWindow> permutation;
-  std::array<MelBand, kBands> bands{};
+  std::array<MelBand, kMaxBands> bands{};
+  std::size_t band_count;
   // A frequency bin contributes to at most two adjacent triangular filters.
   std::array<float, 2 * kBins> weights;
 
-  Tables() {
+  explicit Tables(std::size_t mel_bins) : band_count(mel_bins) {
     for (std::size_t i = 0; i < kWindow; ++i) {
       const double angle = 2.0 * std::numbers::pi * i / kWindow;
       hann[i] = static_cast<float>(0.5 - 0.5 * std::cos(angle));
@@ -57,17 +58,17 @@ struct Tables {
     constexpr double kMinLogHz = 1000.0;
     constexpr double kMinLogMel = kMinLogHz / kLinear;
     const double log_step = std::log(6.4) / 27.0;
-    const double mel_step = (kMinLogMel + std::log(8.0) / log_step) / (kBands + 1);
-    std::array<double, kBands + 2> edges;
-    for (std::size_t i = 0; i < edges.size(); ++i) {
+    const double mel_step = (kMinLogMel + std::log(8.0) / log_step) / (mel_bins + 1);
+    std::array<double, kMaxBands + 2> edges;
+    for (std::size_t i = 0; i < mel_bins + 2; ++i) {
       const double mel = i * mel_step;
       edges[i] = mel < kMinLogMel ? kLinear * mel
                                  : kMinLogHz * std::exp(log_step * (mel - kMinLogMel));
     }
-    edges.back() = 8000.0;
+    edges[mel_bins + 1] = 8000.0;
 
     std::size_t weight = 0;
-    for (std::size_t m = 0; m < kBands; ++m) {
+    for (std::size_t m = 0; m < mel_bins; ++m) {
       const double low = edges[m];
       const double mid = edges[m + 1];
       const double high = edges[m + 2];
@@ -146,7 +147,7 @@ float FrameLogMel(std::span<const float> audio, std::size_t frame, const Tables&
     power[i] = std::norm(x[i]);
   float peak = kLogFloor;
   const auto* weight = tables.weights.data();
-  for (const auto& band : tables.bands) {
+  for (const auto& band : std::span(tables.bands).first(tables.band_count)) {
     double mel = 0.0;
     for (std::size_t i = 0; i < band.size; ++i)
       mel += power[band.first_bin + i] * *weight++;
@@ -160,23 +161,27 @@ float FrameLogMel(std::span<const float> audio, std::size_t frame, const Tables&
 
 }  // namespace
 
-LogMel ComputeLogMel(std::span<const float> pcm16k) {
+LogMel ComputeLogMel(std::span<const float> pcm16k, std::size_t mel_bins) {
+  if (mel_bins != 80 && mel_bins != 128)
+    throw std::invalid_argument("Whisper log-Mel requires 80 or 128 bands");
   if (std::any_of(pcm16k.begin(), pcm16k.end(), [](float sample) { return !std::isfinite(sample); }))
     throw std::invalid_argument("Whisper PCM must contain only finite samples");
 
   LogMel result{pcm16k.size() / kHop, {}};
   if (result.frames == 0)
     return result;
-  if (result.frames > result.values.max_size() / kBands)
+  if (result.frames > result.values.max_size() / mel_bins)
     throw std::length_error("Whisper log-Mel exceeds the maximum output size");
-  result.values.resize(result.frames * kBands);
+  result.values.resize(result.frames * mel_bins);
 
-  static const Tables tables;
+  static const Tables tables80(80);
+  static const Tables tables128(128);
+  const auto& tables = mel_bins == 80 ? tables80 : tables128;
   std::atomic<float> peak{kLogFloor};
   gufo::npu::host::ParallelFor(result.frames, kFrameGrain, [&](std::size_t begin, std::size_t end) {
     float local_peak = kLogFloor;
     for (auto frame = begin; frame < end; ++frame) {
-      const auto frame_peak = FrameLogMel(pcm16k, frame, tables, result.values.data() + frame * kBands);
+      const auto frame_peak = FrameLogMel(pcm16k, frame, tables, result.values.data() + frame * mel_bins);
       local_peak = std::max(local_peak, frame_peak);
     }
     auto old_peak = peak.load(std::memory_order_relaxed);

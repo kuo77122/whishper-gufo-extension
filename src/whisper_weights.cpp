@@ -10,6 +10,12 @@
 
 namespace whisper_turbo {
 namespace {
+using gufo::safetensors::Dtype;
+
+std::size_t ElementBytes(Dtype dtype) {
+  return dtype == Dtype::kF32 ? sizeof(float) : sizeof(std::uint16_t);
+}
+
 float FromHalf(std::uint16_t bits) noexcept {
   const auto wide = static_cast<std::uint32_t>(bits);
   const auto sign = (wide & 0x8000u) << 16;
@@ -43,17 +49,17 @@ Weights::Weights(const std::filesystem::path& path)
 const gufo::safetensors::Tensor& Weights::Find(
     std::string_view name, std::initializer_list<std::uint64_t> shape) const {
   const auto tensor = std::ranges::find(header_.tensors, name, &gufo::safetensors::Tensor::name);
-  if (tensor == header_.tensors.end() || tensor->dtype != gufo::safetensors::Dtype::kF16 ||
+  if (tensor == header_.tensors.end() || (tensor->dtype != Dtype::kF16 && tensor->dtype != Dtype::kF32) ||
       !std::ranges::equal(tensor->shape, shape))
-    throw std::runtime_error("missing FP16 tensor or incompatible Whisper Turbo shape: " + std::string(name));
+    throw std::runtime_error("missing FP16/FP32 tensor or incompatible Whisper shape: " + std::string(name));
   return *tensor;
 }
 
 std::vector<float> Weights::Read(std::string_view name,
                                  std::initializer_list<std::uint64_t> shape) {
   const auto& tensor = Find(name, shape);
-  std::vector<float> values((tensor.end - tensor.begin) / sizeof(std::uint16_t));
-  ReadAt(tensor.begin, values);
+  std::vector<float> values((tensor.end - tensor.begin) / ElementBytes(tensor.dtype));
+  ReadAt(tensor.dtype, tensor.begin, values);
   return values;
 }
 
@@ -61,14 +67,15 @@ void Weights::ReadRow(std::string_view name, std::uint64_t rows, std::uint64_t i
                       std::span<float> out) {
   const auto& tensor = Find(name, {rows, out.size()});
   if (index >= rows) throw std::out_of_range("Whisper embedding index outside checkpoint");
-  ReadAt(tensor.begin + index * out.size() * sizeof(std::uint16_t), out);
+  ReadAt(tensor.dtype, tensor.begin + index * out.size() * ElementBytes(tensor.dtype), out);
 }
 
-void Weights::ReadAt(std::uint64_t offset, std::span<float> values) {
+void Weights::ReadAt(Dtype dtype, std::uint64_t offset, std::span<float> values) {
   auto bytes = std::as_writable_bytes(values);
   file_.seekg(static_cast<std::streamoff>(header_.payload_offset + offset));
-  if (!file_.read(reinterpret_cast<char*>(bytes.data()), values.size() * sizeof(std::uint16_t)))
+  if (!file_.read(reinterpret_cast<char*>(bytes.data()), values.size() * ElementBytes(dtype)))
     throw std::runtime_error("truncated Whisper tensor payload");
+  if (dtype == Dtype::kF32) return;
   // Expand in place from the end: the FP32 write cannot touch an unread half.
   for (std::size_t i = values.size(); i-- > 0;) {
     std::uint16_t bits;

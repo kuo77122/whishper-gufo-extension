@@ -27,7 +27,8 @@ class DecodePolicy {
     bool ended = false;
   };
 
-  DecodePolicy(const Tokenizer& tokenizer, const std::filesystem::path& generation_config);
+  DecodePolicy(const Tokenizer& tokenizer, const std::filesystem::path& generation_config,
+               std::size_t vocab_size);
   using Step = std::function<std::span<const float>(std::uint32_t)>;
   bool HasLanguage(std::string_view language) const;
   // The caller prepares the decoder for each window. Segment times are in

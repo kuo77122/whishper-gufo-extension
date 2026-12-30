@@ -15,6 +15,13 @@
     "model_ids": ["whisper-large-v3-turbo"],
     "target": "gufo_whisper_turbo",
     "entry": "whisper_turbo_provider_register"
+  }, {
+    "id": "whisper-large-v2",
+    "capability": "speech_recognition",
+    "keys": ["safetensors:whisper_large_v2"],
+    "model_ids": ["whisper-large-v2"],
+    "target": "gufo_whisper_turbo",
+    "entry": "whisper_large_v2_provider_register"
   }],
   "options": [{
     "name": "--whisper-npu-designs",
@@ -38,7 +45,7 @@
     "name": "--whisper-timestamps",
     "type": "boolean",
     "commands": ["serve asr", "transcribe"],
-    "providers": ["whisper-large-v3-turbo"],
+    "providers": ["whisper-large-v3-turbo", "whisper-large-v2"],
     "help": "Generate model-native segment timestamps (default: text only)"
   }, {
     "name": "--whisper-cpu-attention",
@@ -62,8 +69,8 @@
     "name": "--whisper-hip",
     "type": "boolean",
     "commands": ["serve asr", "transcribe"],
-    "providers": ["whisper-large-v3-turbo"],
-    "help": "Run Whisper model stages on a gfx1151 GPU through HIP (no NPU required)"
+    "providers": ["whisper-large-v3-turbo", "whisper-large-v2"],
+    "help": "Run Whisper model stages on a gfx1151 GPU through HIP (required for large-v2; no NPU required)"
   }],
   "models": [{
     "id": "whisper-large-v3-turbo",
@@ -76,6 +83,19 @@
       "install": "required",
       "entry": ".",
       "source": {"hf": "openai/whisper-large-v3-turbo", "revision": "41f01f3fe87f28c78e2fbf8b568835947dd65ed9"},
+      "include": ["config.json", "model.safetensors", "vocab.json", "merges.txt", "added_tokens.json", "generation_config.json"]
+    }]
+  }, {
+    "id": "whisper-large-v2",
+    "provider": "whisper-large-v2",
+    "license": "apache-2.0",
+    "description": "OpenAI Whisper large-v2 for AMD Strix Halo: gfx1151 HIP only",
+    "components": [{
+      "role": "weights",
+      "option": "--model",
+      "install": "required",
+      "entry": ".",
+      "source": {"hf": "openai/whisper-large-v2", "revision": "ae4642769ce2ad8fc292556ccea8e901f1530655"},
       "include": ["config.json", "model.safetensors", "vocab.json", "merges.txt", "added_tokens.json", "generation_config.json"]
     }]
   }],

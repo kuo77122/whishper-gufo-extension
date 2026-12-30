@@ -23,6 +23,17 @@ def main(directory):
         (directory / f'{file}.json').write_text(json.dumps(data), encoding='utf-8')
     (directory / 'merges.txt').write_text('#version: 0.2\nh i\n', encoding='utf-8')
 
+    v2 = directory / 'v2'
+    v2.mkdir()
+    for file in ['vocab.json', 'merges.txt']:
+        (v2 / file).write_bytes((directory / file).read_bytes())
+    v2_controls = {token: token_id - (token_id >= 50360) for token, token_id in controls.items()}
+    v2_controls['<|30.00|>'] = 51864
+    (v2 / 'added_tokens.json').write_text(json.dumps(v2_controls), encoding='utf-8')
+    (v2 / 'generation_config.json').write_text(
+        json.dumps({**config, 'no_timestamps_token_id': 50363}), encoding='utf-8'
+    )
+
 
 if __name__ == '__main__':
     main(Path(sys.argv[1]))

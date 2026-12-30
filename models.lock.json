@@ -15,6 +15,21 @@
           {"path": "generation_config.json", "size": 3772, "sha256": "cce11bfe3aaa6ae9e072ea2637caaec8795e68d9b67e655a5af16ee509681a4c"}
         ]
       }
+    },
+    "whisper-large-v2": {
+      "weights": {
+        "source": {"hf": "openai/whisper-large-v2", "revision": "ae4642769ce2ad8fc292556ccea8e901f1530655"},
+        "include": ["config.json", "model.safetensors", "vocab.json", "merges.txt", "added_tokens.json", "generation_config.json"],
+        "exclude": [],
+        "files": [
+          {"path": "config.json", "size": 1993, "sha256": "5f1573015838f8d679678b09354b537061561c55fd22eecd129ef4cf8588a470"},
+          {"path": "model.safetensors", "size": 6173370152, "sha256": "57a1ba2a82c093cabff2541409ae778c97145378b9ddfa722763cb1cb8f9020b"},
+          {"path": "vocab.json", "size": 835550, "sha256": "8f680bba319e01a653d2e8a5dbc17a9157179e0576e6ce74ce0c06356c6e24f9"},
+          {"path": "merges.txt", "size": 493869, "sha256": "2df2990a395e35e8dfbc7511e08c12d56018d8d04691e0133e5d63b21e154dc6"},
+          {"path": "added_tokens.json", "size": 34604, "sha256": "9715fd2243b6f06a5858b5e32950d2853f73dd5bc201aafcf76f5082a2d8acd1"},
+          {"path": "generation_config.json", "size": 4294, "sha256": "031721643aab5be7250eb668c6b9b5c67d2549420522ac1291bfd346bfff6297"}
+        ]
+      }
     }
   }
 }

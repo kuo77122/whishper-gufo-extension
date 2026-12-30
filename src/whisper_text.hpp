@@ -19,7 +19,7 @@ class Tokenizer {
   // Control IDs absent from vocab are read from a sibling added_tokens.json
   // (preferred) or tokenizer.json when available.
   Tokenizer(const std::filesystem::path& vocab,
-            const std::filesystem::path& merges);
+            const std::filesystem::path& merges, std::size_t vocab_size);
 
   // Concatenates raw bytes before interpreting UTF-8: a character may span
   // multiple tokens. Added tokens (including timestamps) are omitted.

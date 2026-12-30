@@ -35,7 +35,13 @@ namespace {
 namespace ext = gufo::ext;
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
-constexpr char kModel[] = "whisper-large-v3-turbo";
+struct Model {
+  const char* id;
+  int mel_bins, decoder_layers, vocab_size;
+  bool hip_only;
+};
+constexpr Model kTurbo{"whisper-large-v3-turbo", Encoder::kMelBins, 4, Decoder::kVocab, false};
+constexpr Model kLargeV2{"whisper-large-v2", 80, 32, 51865, true};
 constexpr std::uint32_t kRate = 16000;
 constexpr std::uint64_t kMaxSeconds = 1800;
 constexpr std::size_t kTailOverlapFrames = 500;  // 5 s at 100 mel frames/s.
@@ -44,6 +50,7 @@ double Ms(Clock::time_point start) {
   return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
+template <const Model& model>
 bool Probe(std::string_view root) {
   try {
     std::ifstream file(fs::path(root) / "config.json", std::ios::binary);
@@ -51,24 +58,29 @@ bool Probe(std::string_view root) {
     const std::string text{std::istreambuf_iterator<char>(file), {}};
     const auto config = gufo::json::parse(text);
     return config.member_str("model_type") == "whisper" &&
-           config.member_size("vocab_size") == Decoder::kVocab &&
+           config.member_size("vocab_size") == model.vocab_size &&
+           config.member_size("num_mel_bins") == model.mel_bins &&
            config.member_size("d_model") == Encoder::kWidth &&
-           config.member_size("encoder_layers") == 32 && config.member_size("decoder_layers") == 4;
+           config.member_size("encoder_layers") == 32 &&
+           config.member_size("decoder_layers") == model.decoder_layers;
   } catch (const std::exception&) {
     return false;
   }
 }
 
+template <const Model& model>
 void CheckModel(const fs::path& root) {
-  if (!Probe(root.string())) throw std::runtime_error("this provider requires Whisper large-v3-turbo");
+  if (!Probe<model>(root.string()))
+    throw std::runtime_error(std::string("this provider requires ") + model.id);
   for (const auto* name : {"model.safetensors", "vocab.json", "merges.txt", "added_tokens.json",
                            "generation_config.json"})
     if (!fs::is_regular_file(root / name)) throw std::runtime_error("missing " + (root / name).string());
 }
 
+template <const Model& model>
 bool Resolve(std::string_view root, std::string* error) {
   try {
-    CheckModel(fs::path(root));
+    CheckModel<model>(fs::path(root));
     return true;
   } catch (const std::exception& e) {
     if (error) *error = e.what();
@@ -139,14 +151,14 @@ class NpuStages {
 
 class Runner final : public ext::AsrRunner {
  public:
-  Runner(const fs::path& root, const fs::path& npu, bool timestamps, bool cpu_attention,
+  Runner(const Model& model, const fs::path& root, const fs::path& npu, bool timestamps, bool cpu_attention,
          bool cpu_decoder, bool hip_decoder, bool pure_hip, EncoderAttention attention, const fs::path& short_designs)
-      : timestamps_(timestamps), weights_(root / "model.safetensors"),
-        tokenizer_(root / "vocab.json", root / "merges.txt"),
-        policy_(tokenizer_, root / "generation_config.json") {
+      : model_(model), timestamps_(timestamps), weights_(root / "model.safetensors"),
+        tokenizer_(root / "vocab.json", root / "merges.txt", model.vocab_size),
+        policy_(tokenizer_, root / "generation_config.json", model.vocab_size) {
 #ifdef ENGINE_ENABLE_HIP
     if (pure_hip) {
-      hip_ = std::make_unique<HipDecoder>(weights_);
+      hip_ = std::make_unique<HipDecoder>(weights_, model.mel_bins, model.decoder_layers, model.vocab_size);
       return;
     }
 #else
@@ -155,7 +167,7 @@ class Runner final : public ext::AsrRunner {
     npu_ = std::make_unique<NpuStages>(weights_, npu, cpu_attention, cpu_decoder, hip_decoder, attention, short_designs);
   }
 
-  std::string ModelId() const override { return kModel; }
+  std::string ModelId() const override { return model_.id; }
   std::string BackendName() const override {
     if (!npu_) return "native-hip";
     if (npu_->decoder.UsesHip()) return "native-xdna2+hip";
@@ -223,7 +235,7 @@ class Runner final : public ext::AsrRunner {
       auto phase = Clock::now();
       LogMel mel;
       try {
-        mel = ComputeLogMel(samples);
+        mel = ComputeLogMel(samples, model_.mel_bins);
       } catch (const std::invalid_argument& e) {
         result->invalid_audio = true;
         return fail(e.what());
@@ -234,7 +246,7 @@ class Runner final : public ext::AsrRunner {
       // Do not change long-audio window boundaries or decode the tail with a second model shape.
       const bool short_window = npu_ && npu_->short_cascade && mel.frames <= Encoder::kShortFrames;
       const auto frames = short_window ? Encoder::kShortFrames : Encoder::kFrames;
-      std::vector<float> window(std::size_t(frames) * Encoder::kMelBins);
+      std::vector<float> window(std::size_t(frames) * model_.mel_bins);
       // Long recordings need model timestamp tokens to place the next
       // window even when the caller only asked for the transcript.
       const bool timed_decode = timestamps_ || mel.frames > Encoder::kFrames;
@@ -247,8 +259,8 @@ class Runner final : public ext::AsrRunner {
       for (std::size_t offset = 0; offset < mel.frames;) {
         if (cancelled()) return fail("Whisper transcription cancelled");
         const auto rows = std::min(mel.frames - offset, std::size_t(frames));
-        const auto values = rows * Encoder::kMelBins;
-        std::copy_n(mel.values.data() + offset * Encoder::kMelBins, values, window.data());
+        const auto values = rows * model_.mel_bins;
+        std::copy_n(mel.values.data() + offset * model_.mel_bins, values, window.data());
         std::fill(window.begin() + values, window.end(), 0.0f);
         phase = Clock::now();
         std::span<const float> encoded;
@@ -338,6 +350,7 @@ class Runner final : public ext::AsrRunner {
                              decoder.UsesHip() ? device + " + " + decoder.HipDeviceName() : device, true, false}};
   }
 
+  const Model& model_;
   bool timestamps_;
   std::timed_mutex mutex_;
   Weights weights_;
@@ -349,10 +362,11 @@ class Runner final : public ext::AsrRunner {
 #endif
 };
 
+template <const Model& model>
 std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std::string* error) {
   try {
     const fs::path root(options.model_root);
-    CheckModel(root);
+    CheckModel<model>(root);
     if (!options.projector_path.empty()) throw std::invalid_argument("Whisper does not take --mmproj");
     const auto* override_dir = ext::FindOption<std::string>(options.provider_options, "--whisper-npu-designs");
     const fs::path dir = override_dir ? fs::path(*override_dir) : root / "npu";
@@ -364,6 +378,8 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
     const bool hip_decoder = hip_option && *hip_option;
     const auto* pure_hip_option = ext::FindOption<bool>(options.provider_options, "--whisper-hip");
     const bool pure_hip = pure_hip_option && *pure_hip_option;
+    if (model.hip_only && !pure_hip)
+      throw std::invalid_argument("whisper-large-v2 requires --whisper-hip");
     const auto* encoder_option = ext::FindOption<std::string>(options.provider_options, "--whisper-encoder-attention");
     auto attention = EncoderAttention::kAmd;
     if (encoder_option) {
@@ -430,7 +446,7 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
         require("self_attention_" + std::to_string(i) + ".insts");
     }
     const auto* timestamps = ext::FindOption<bool>(options.provider_options, "--whisper-timestamps");
-    return std::make_unique<Runner>(root, dir, timestamps && *timestamps, cpu_attention, cpu_decoder,
+    return std::make_unique<Runner>(model, root, dir, timestamps && *timestamps, cpu_attention, cpu_decoder,
                                     hip_decoder, pure_hip, attention, short_designs);
   } catch (const std::exception& e) {
     if (error) *error = e.what();
@@ -440,9 +456,23 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
 }  // namespace
 }  // namespace whisper_turbo
 
+namespace {
+template <const whisper_turbo::Model& model>
+void RegisterAsr(gufo::ext::Registry& registry) {
+  registry.AddAsrProvider({.id = model.id, .probe = &whisper_turbo::Probe<model>,
+                           .resolve = &whisper_turbo::Resolve<model>,
+                           .create_with_options = &whisper_turbo::Create<model>});
+}
+}  // namespace
+
 void whisper_turbo_provider_register(gufo::ext::Registry& registry) {
   registry.AddProvider(gufo::ext::generated::extension_whisper_turbo::kProvider_whisper_large_v3_turbo);
-  registry.AddAsrProvider({.id = "whisper-large-v3-turbo", .probe = &whisper_turbo::Probe,
-                           .resolve = &whisper_turbo::Resolve, .create_with_options = &whisper_turbo::Create});
+  RegisterAsr<whisper_turbo::kTurbo>(registry);
 }
+
+void whisper_large_v2_provider_register(gufo::ext::Registry& registry) {
+  registry.AddProvider(gufo::ext::generated::extension_whisper_turbo::kProvider_whisper_large_v2);
+  RegisterAsr<whisper_turbo::kLargeV2>(registry);
+}
+
 void whisper_turbo_register(gufo::ext::Registry&) {}

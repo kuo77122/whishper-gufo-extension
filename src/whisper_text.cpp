@@ -10,7 +10,6 @@
 namespace whisper_turbo {
 namespace {
 
-constexpr std::uint32_t kVocabularySize = 51866;
 constexpr auto kNoToken = std::numeric_limits<std::uint32_t>::max();
 
 enum class Kind { Letter, Number, Space, Other };
@@ -615,14 +614,16 @@ gufo::json::Value ReadJson(const std::filesystem::path& path) {
 }  // namespace
 
 Tokenizer::Tokenizer(const std::filesystem::path& vocab,
-                     const std::filesystem::path& merges) {
+                     const std::filesystem::path& merges, std::size_t vocab_size) {
+  if (vocab_size != 51865 && vocab_size != 51866)
+    throw std::invalid_argument("unsupported Whisper vocabulary size");
   byte_ids_.fill(kNoToken);
-  std::vector<bool> seen(kVocabularySize);
+  std::vector<bool> seen(vocab_size);
   const auto load = [&](const std::filesystem::path& path, const std::string& token,
                         const gufo::json::Value& number, bool added) {
-    const auto id = number.as_size(kVocabularySize);
+    const auto id = number.as_size(vocab_size);
     // The official base vocabulary contains an empty, non-emitting entry.
-    if ((added && token.empty()) || id >= kVocabularySize)
+    if ((added && token.empty()) || id >= vocab_size)
       throw AssetError(path, "invalid tokenizer vocabulary entry");
     const auto [entry, inserted] = ids_.try_emplace(token, id);
     if (!inserted || seen[id]) {
@@ -651,9 +652,9 @@ Tokenizer::Tokenizer(const std::filesystem::path& vocab,
 
   {
     const auto root = ReadJson(vocab);
-    if (!root.is_object() || root.empty() || root.size() > kVocabularySize)
+    if (!root.is_object() || root.empty() || root.size() > vocab_size)
       throw AssetError(vocab, "expected a Whisper vocabulary object");
-    ids_.reserve(kVocabularySize);
+    ids_.reserve(vocab_size);
     decoded_.resize(root.size());
     for (const auto& [token, id] : root.members())
       load(vocab, token, id, false);

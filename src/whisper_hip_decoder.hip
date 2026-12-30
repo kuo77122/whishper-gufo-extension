@@ -28,7 +28,7 @@ struct WeightsSource {
   Weights& weights;
   std::string prefix;
   std::vector<float> operator()(std::string_view key, int rows, int cols) const {
-    if (key == "token_w") return weights.Read(kEmbedding, {VOCAB, W});
+    if (key == "token_w") return weights.Read(kEmbedding, {std::uint64_t(rows), W});
     if (key == "self_qkv_w") return Join(weights, prefix + "self_attn.", "qkv");
     if (key == "self_qkv_b") {
       std::vector<float> bias(3 * W);
@@ -53,7 +53,8 @@ struct WeightsSource {
 }  // namespace
 
 struct GpuPrefill {
-  explicit GpuPrefill(Weights& w) : encoder(w) {
+  explicit GpuPrefill(Weights& w, int mel_bins, int layer_count)
+      : encoder(w, mel_bins), weights(layer_count), bias(layer_count) {
     for (std::size_t i = 0; i < weights.size(); ++i) {
       const auto prefix = "model.decoder.layers." + std::to_string(i) + ".encoder_attn.";
       weights[i] = std::make_unique<Device<std::uint16_t>>(kCrossWidth * W);
@@ -70,9 +71,8 @@ struct GpuPrefill {
     const auto stream = decoder.queue.stream;
     as_bf16<<<grid(R*W),256,0,stream>>>(encoder.Output(), input.ptr, R*W);
     for (std::size_t i = 0; i < weights.size(); ++i) {
-      auto* cache = decoder.layers[i]->cross.ptr;
-      gemm.Run(weights[i]->ptr, input.ptr, cache, R, kCrossWidth, W, stream);
-      cross_bias<<<grid(R*W),256,0,stream>>>(cache, bias[i]->ptr);
+      gemm.Run(weights[i]->ptr, input.ptr, cross.ptr, R, kCrossWidth, W, stream);
+      pack_cross<<<grid(R*W),256,0,stream>>>(cross.ptr, bias[i]->ptr, decoder.layers[i]->cross.ptr);
     }
     check(hipGetLastError());
     check(hipStreamSynchronize(stream));
@@ -80,20 +80,22 @@ struct GpuPrefill {
 
   ResidentEncoder encoder;
   Bf16Gemm gemm;
-  std::array<std::unique_ptr<Device<std::uint16_t>>, 4> weights;
-  std::array<std::unique_ptr<Device<float>>, 4> bias;
+  std::vector<std::unique_ptr<Device<std::uint16_t>>> weights;
+  std::vector<std::unique_ptr<Device<float>>> bias;
   Device<std::uint16_t> input{R*W};
+  Device<float> cross{R*kCrossWidth};
 };
 
 struct HipDecoder::Impl {
-  Impl(gufo::npu::Device* npu, Weights& model)
-      : weights(model), gpu(WeightsSource{weights, "model.decoder."}),
-        positions(weights.Read("model.decoder.embed_positions.weight", {MAX_POS, W})), logits(VOCAB) {
+  Impl(gufo::npu::Device* npu, Weights& model, int mel_bins, int decoder_layers, int vocab_size)
+      : weights(model), gpu(WeightsSource{weights, "model.decoder."}, decoder_layers, vocab_size),
+        positions(weights.Read("model.decoder.embed_positions.weight", {MAX_POS, W})), logits(vocab_size),
+        ids(decoder_layers), value_bias(decoder_layers) {
     if (npu) {
       prefill.emplace(gufo::npu::BfpGemm::Open(*npu, gufo::npu::FindDesign("bfpgemm"), std::size_t{32} << 20));
       cross = std::make_unique_for_overwrite<float[]>(CROSS * kCrossWidth);
     } else {
-      resident = std::make_unique<GpuPrefill>(weights);
+      resident = std::make_unique<GpuPrefill>(weights, mel_bins, decoder_layers);
     }
     hipDeviceProp_t props{};
     int ordinal;
@@ -108,6 +110,7 @@ struct HipDecoder::Impl {
         value_bias[i] = weights.Read(prefix + "encoder_attn.v_proj.bias", {W});
       }
     }
+    if (resident) gpu.CaptureGraph();
   }
 
   Weights& weights;
@@ -117,16 +120,17 @@ struct HipDecoder::Impl {
   std::vector<float> positions;
   std::unique_ptr<float[]> cross;
   std::vector<float> logits;
-  std::array<int, 4> ids;
-  std::array<std::vector<float>, 4> value_bias;
-  std::array<float, W> input;
+  std::vector<int> ids;
+  std::vector<std::vector<float>> value_bias;
+  TokenInput input;
   std::string device;
   int position = MAX_POS;
 };
 
 HipDecoder::HipDecoder(gufo::npu::Device& device, Weights& weights)
-    : impl_(std::make_unique<Impl>(&device, weights)) {}
-HipDecoder::HipDecoder(Weights& weights) : impl_(std::make_unique<Impl>(nullptr, weights)) {}
+    : impl_(std::make_unique<Impl>(&device, weights, 128, 4, VOCAB)) {}
+HipDecoder::HipDecoder(Weights& weights, int mel_bins, int decoder_layers, int vocab_size)
+    : impl_(std::make_unique<Impl>(nullptr, weights, mel_bins, decoder_layers, vocab_size)) {}
 HipDecoder::~HipDecoder() = default;
 
 void HipDecoder::Prepare(std::span<const float> encoder) {
@@ -166,11 +170,12 @@ std::span<const float> HipDecoder::Step(std::uint32_t token) {
   auto& d = *impl_;
   if (d.position >= MAX_POS)
     throw std::runtime_error("Whisper decoder requires a prepared window and a free token position");
-  d.weights.ReadRow(kEmbedding, VOCAB, token, d.input);
+  d.weights.ReadRow(kEmbedding, d.logits.size(), token, d.input.hidden);
   const auto* pos = d.positions.data() + d.position * W;
-  for (int i = 0; i < W; ++i) d.input[i] += pos[i];
+  for (int i = 0; i < W; ++i) d.input.hidden[i] += pos[i];
+  d.input.position = d.position;
   try {
-    d.gpu.Step(d.input.data(), hipMemcpyHostToDevice, d.position, d.logits.data());
+    d.gpu.Step(d.input, d.logits.data());
   } catch (...) {
     d.position = MAX_POS;
     throw;
