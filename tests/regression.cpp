@@ -98,6 +98,94 @@ void Text(const Tokenizer& tokenizer) {
           "user prompt text was interpreted as a control token");
 }
 
+// Cache-aware model: each row predicts the next token after the current input.
+struct SpecScript {
+  std::size_t vocab, prefix;
+  std::vector<std::uint32_t> sequence, target, draft;
+  std::vector<std::pair<std::size_t, std::uint32_t>> mistakes;
+  std::vector<float> logits, verified;
+  std::vector<std::size_t> rewinds;
+  bool prepared = false;
+
+  std::span<const float> Row(std::size_t position, bool is_draft) {
+    logits.assign(vocab, -100.0f);
+    auto token = position < prefix ? kJa :
+        position - prefix < sequence.size() ? sequence[position - prefix] : kEnd;
+    if (is_draft && position >= prefix) {
+      for (auto [index, wrong] : mistakes)
+        if (index == position - prefix) token = wrong;
+    }
+    logits[token] = 15.0f;
+    return logits;
+  }
+  std::span<const float> Target(std::uint32_t token) {
+    target.push_back(token);
+    return Row(target.size(), false);
+  }
+  std::span<const float> Draft(std::uint32_t token) {
+    draft.push_back(token);
+    return Row(draft.size(), true);
+  }
+  std::span<const float> Verify(std::span<const std::uint32_t> tokens) {
+    verified.clear();
+    for (const auto token : tokens) {
+      const auto row = Target(token);
+      verified.insert(verified.end(), row.begin(), row.end());
+    }
+    return verified;
+  }
+  void Rewind(std::size_t position) {
+    Require(position <= target.size() && position <= draft.size(), "rewind exceeds cache");
+    target.resize(position);
+    draft.resize(position);
+    Require(target == draft, "draft and target caches diverged after rewind");
+    rewinds.push_back(position);
+  }
+};
+
+void Speculative(const DecodePolicy& policy, std::uint32_t vocab) {
+  const auto first_time = kTime - (kVocab - vocab);
+  const auto compare = [&](std::vector<std::uint32_t> sequence, std::size_t timed_frames,
+                           std::vector<std::pair<std::size_t, std::uint32_t>> mistakes,
+                           std::size_t block, std::size_t limit, std::string_view language,
+                           bool expect_rewind) {
+    const auto prefix = timed_frames ? std::size_t(5) : std::size_t(6);
+    SpecScript baseline{.vocab = vocab, .prefix = prefix, .sequence = sequence};
+    const auto expected = policy.Run([&](auto token) { return baseline.Target(token); },
+                                     language, "hi", limit, timed_frames);
+    SpecScript model{.vocab = vocab, .prefix = prefix, .sequence = sequence, .mistakes = mistakes};
+    const DecodePolicy::Speculation spec{
+        block, [&] { model.prepared = true; },
+        [&](auto token) { return model.Draft(token); },
+        [&](auto tokens) { return model.Verify(tokens); },
+        [&](auto position) { model.Rewind(position); }};
+    const auto actual = policy.Run([&](auto token) { return model.Target(token); },
+                                   language, "hi", limit, timed_frames, {}, &spec);
+    Require(actual.tokens == expected.tokens && actual.text == expected.text &&
+                actual.language == expected.language && actual.ended == expected.ended &&
+                actual.advance_frames == expected.advance_frames &&
+                actual.segments.size() == expected.segments.size(),
+            "speculation changed greedy output");
+    for (std::size_t i = 0; i < actual.segments.size(); ++i)
+      Require(actual.segments[i].begin_frame == expected.segments[i].begin_frame &&
+                  actual.segments[i].end_frame == expected.segments[i].end_frame &&
+                  actual.segments[i].text == expected.segments[i].text,
+              "speculation changed timed segments");
+    if (language == "en") {
+      Require(model.prepared && actual.speculative_batches > 0, "speculation did not run");
+      Require(!expect_rewind || !model.rewinds.empty(), "draft rejection did not rewind");
+    } else {
+      Require(!model.prepared && actual.speculative_batches == 0 && model.rewinds.empty(),
+              "non-English decode used speculation");
+    }
+  };
+  compare({kHi, kHi, kHi, kHi, kHi, kEnd}, 0, {{1, 'x'}, {3, kEnd}}, 4, 12, "en", true);
+  compare({kHi, kHi, kHi, kHi, kHi, kEnd}, 0, {}, 2, 5, "en", false);
+  compare({first_time + 3, kHi, first_time + 6, first_time + 6, kHi, kEnd},
+          120, {{2, kHi}}, 4, 12, "en", true);
+  compare({kHi, kHi, kEnd}, 0, {{1, 'x'}}, 4, 8, "ja", false);
+}
+
 void Decode(const DecodePolicy& policy, std::uint32_t vocab) {
   const auto shift = kVocab - vocab;
   const auto first_time = kTime - shift;
@@ -136,11 +224,13 @@ int main(int argc, char** argv) {
     Text(tokenizer);
     std::cout << "PASS: byte-level BPE, UTF-8, and literal controls\n";
     Decode(DecodePolicy(tokenizer, fixture / "generation_config.json", kVocab), kVocab);
+    Speculative(DecodePolicy(tokenizer, fixture / "generation_config.json", kVocab), kVocab);
     Rejects<std::runtime_error>([&] { DecodePolicy invalid(tokenizer, fixture / "bad_config.json", kVocab); },
                                 "invalid language token");
     const auto v2 = fixture / "v2";
     const Tokenizer large_v2(v2 / "vocab.json", v2 / "merges.txt", kVocab - 1);
     Decode(DecodePolicy(large_v2, v2 / "generation_config.json", kVocab - 1), kVocab - 1);
+    Speculative(DecodePolicy(large_v2, v2 / "generation_config.json", kVocab - 1), kVocab - 1);
     Rejects<std::runtime_error>(
         [&] { DecodePolicy invalid(large_v2, v2 / "generation_config.json", kVocab); }, "generation config");
     std::cout << "PASS: decode, timestamp bounds, unfinished suffix, and validation\n";

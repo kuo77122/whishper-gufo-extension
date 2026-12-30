@@ -6,6 +6,7 @@
 #include <gufo/ext/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <fstream>
 #include <iterator>
@@ -69,7 +70,8 @@ bool DecodePolicy::HasLanguage(std::string_view language) const {
 
 DecodePolicy::Result DecodePolicy::Run(const Step& step, std::string_view language,
                                        std::string_view context, std::size_t max_tokens,
-                                       std::size_t timed_frames, const std::function<bool()>& cancelled) const {
+                                       std::size_t timed_frames, const std::function<bool()>& cancelled,
+                                       const Speculation* speculation) const {
   Result result;
   auto selected = languages_.end();
   if (!language.empty()) {
@@ -116,8 +118,7 @@ DecodePolicy::Result DecodePolicy::Run(const Step& step, std::string_view langua
   const auto max_time = first_time_ + static_cast<std::uint32_t>(std::min(timed_frames / 2, std::size_t(1500)));
   auto next_time = first_time_;
   std::size_t begin = 0, committed = 0;
-  for (std::size_t i = 0; i < count; ++i) {
-    check();
+  const auto choose = [&](std::span<const float> scores, std::size_t i, std::uint32_t time) {
     std::uint32_t id = 0;
     float best = -std::numeric_limits<float>::infinity();
     const auto last_time = i > 0 && result.tokens.back() >= first_time_;
@@ -125,7 +126,7 @@ DecodePolicy::Result DecodePolicy::Run(const Step& step, std::string_view langua
     for (std::uint32_t candidate = i == 0 && timed_frames ? end_ + 1 : after_close ? end_ : 0;
          candidate <= end_; ++candidate) {
       if (suppress_[candidate] || (i == 0 && suppress_first_[candidate])) continue;
-      const auto score = logits[candidate];
+      const auto score = scores[candidate];
       if (!std::isfinite(score)) throw std::runtime_error("non-finite Whisper text logits");
       if (score > best) {
         id = candidate;
@@ -134,19 +135,19 @@ DecodePolicy::Result DecodePolicy::Run(const Step& step, std::string_view langua
     }
     if (timed_frames && (!last_time || after_close)) {
       const auto high = i == 0 ? std::min(max_time, first_time_ + 50) : max_time;
-      if (next_time <= high) {
-        auto stamp = next_time;
-        for (auto candidate = next_time; candidate <= high; ++candidate) {
-          if (!std::isfinite(logits[candidate])) throw std::runtime_error("non-finite Whisper time logits");
-          if (logits[candidate] > logits[stamp]) stamp = candidate;
+      if (time <= high) {
+        auto stamp = time;
+        for (auto candidate = time; candidate <= high; ++candidate) {
+          if (!std::isfinite(scores[candidate])) throw std::runtime_error("non-finite Whisper time logits");
+          if (scores[candidate] > scores[stamp]) stamp = candidate;
         }
-        const float peak = logits[stamp];
+        const float peak = scores[stamp];
         // logsumexp(time) and max(text) share the same softmax normalization.
         // Skip exponentials when the maximum alone already beats text.
         double mass = 0;
         if (peak <= best) {
-          for (auto candidate = next_time; candidate <= high; ++candidate)
-            mass += std::exp(double(logits[candidate]) - best);
+          for (auto candidate = time; candidate <= high; ++candidate)
+            mass += std::exp(double(scores[candidate]) - best);
         }
         if (peak > best || mass > 1.0) {
           id = stamp;
@@ -155,10 +156,16 @@ DecodePolicy::Result DecodePolicy::Run(const Step& step, std::string_view langua
       }
     }
     if (!std::isfinite(best)) throw std::runtime_error("all Whisper tokens were suppressed");
+    return id;
+  };
+  const auto commit = [&](std::uint32_t id) {
+    const auto i = result.tokens.size();
     if (id == end_) {
       result.ended = true;
-      break;
+      return;
     }
+    const auto last_time = i > 0 && result.tokens.back() >= first_time_;
+    const auto after_close = last_time && i > 1 && result.tokens[i - 2] < first_time_;
     if (timed_frames && id >= first_time_) {
       const auto frame = std::size_t(id - first_time_) * 2;
       if (i == 0 || after_close) {
@@ -173,7 +180,86 @@ DecodePolicy::Result DecodePolicy::Run(const Step& step, std::string_view langua
       }
     }
     result.tokens.push_back(id);
-    if (i + 1 < count) logits = step(id);
+  };
+
+  const bool enabled = speculation && (speculation->block == 2 || speculation->block == 4) &&
+                       result.language == "en";
+  bool prepared = false;
+  std::uint32_t known = 0;
+  bool has_known = false;
+  while (result.tokens.size() < count && !result.ended) {
+    check();
+    const auto i = result.tokens.size();
+    const auto id = has_known ? known : choose(logits, i, next_time);
+    has_known = false;
+    if (!enabled || id == end_ || count - i < speculation->block) {
+      commit(id);
+      if (!result.ended && result.tokens.size() < count) logits = step(id);
+      continue;
+    }
+
+    if (!prepared) {
+      speculation->prepare();
+      if (!prompt.empty()) {
+        check();
+        speculation->draft_step(previous_);
+        for (const auto token : std::span(prompt).last(std::min(prompt.size(), std::size_t(223)))) {
+          check();
+          speculation->draft_step(token);
+        }
+      }
+      for (const auto token : {start_, selected->second, transcribe_}) {
+        check();
+        speculation->draft_step(token);
+      }
+      if (!timed_frames) {
+        check();
+        speculation->draft_step(no_times_);
+      }
+      prepared = true;
+    }
+
+    std::array<std::uint32_t, 4> proposal;
+    const auto candidates = std::span(proposal).first(speculation->block);
+    candidates.front() = id;
+    auto draft_time = next_time;
+    for (std::size_t n = 1; n < candidates.size(); ++n) {
+      check();
+      const auto previous = candidates[n - 1];
+      if (previous == end_) {
+        candidates[n] = end_;
+        continue;
+      }
+      const auto index = result.tokens.size();
+      const bool last = index > 0 && result.tokens.back() >= first_time_;
+      const bool after = last && index > 1 && result.tokens[index - 2] < first_time_;
+      if (timed_frames && previous >= first_time_)
+        draft_time = index == 0 || after ? previous + 1 : previous;
+      result.tokens.push_back(previous);
+      const auto draft_logits = speculation->draft_step(previous);
+      candidates[n] = choose(draft_logits, result.tokens.size(), draft_time);
+    }
+    result.tokens.resize(i);
+
+    check();
+    const auto verified = speculation->verify(candidates);
+    ++result.speculative_batches;
+    for (std::size_t n = 0; n < candidates.size(); ++n) {
+      check();
+      commit(candidates[n]);
+      if (result.ended || result.tokens.size() == count) break;
+      const auto row = verified.subspan(n * suppress_.size(), suppress_.size());
+      known = choose(row, result.tokens.size(), next_time);
+      has_known = true;
+      if (n + 1 < candidates.size() && known != candidates[n + 1]) {
+        speculation->rewind(used + result.tokens.size());
+        break;
+      }
+      if (n + 1 == candidates.size() && known != end_ && count - result.tokens.size() >= candidates.size()) {
+        // The next batch needs the draft to consume the last accepted token.
+        speculation->draft_step(candidates[n]);
+      }
+    }
   }
   result.advance_frames = timed_frames;
   if (timed_frames && !result.ended && committed != 0 && result.tokens.size() > committed) {

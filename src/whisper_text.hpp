@@ -30,6 +30,9 @@ class Tokenizer {
   [[nodiscard]] std::vector<std::uint32_t> Encode(std::string_view text) const;
   [[nodiscard]] std::optional<std::uint32_t> TokenId(std::string_view token) const;
 
+  // A decoder-only draft consumes and proposes target token IDs, not text.
+  [[nodiscard]] bool HasSameVocabulary(const Tokenizer& other) const { return ids_ == other.ids_; }
+
  private:
   struct StringHash {
     using is_transparent = void;

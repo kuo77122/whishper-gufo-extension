@@ -42,6 +42,9 @@ struct Model {
 };
 constexpr Model kTurbo{"whisper-large-v3-turbo", Encoder::kMelBins, 4, Decoder::kVocab, false};
 constexpr Model kLargeV2{"whisper-large-v2", 80, 32, 51865, true};
+#ifdef ENGINE_ENABLE_HIP
+constexpr Model kDistilV2{"distil-large-v2", kLargeV2.mel_bins, 2, kLargeV2.vocab_size, true};
+#endif
 constexpr std::uint32_t kRate = 16000;
 constexpr std::uint64_t kMaxSeconds = 1800;
 constexpr std::size_t kTailOverlapFrames = 500;  // 5 s at 100 mel frames/s.
@@ -152,13 +155,31 @@ class NpuStages {
 class Runner final : public ext::AsrRunner {
  public:
   Runner(const Model& model, const fs::path& root, const fs::path& npu, bool timestamps, bool cpu_attention,
-         bool cpu_decoder, bool hip_decoder, bool pure_hip, EncoderAttention attention, const fs::path& short_designs)
+         bool cpu_decoder, bool hip_decoder, bool pure_hip, EncoderAttention attention,
+         const fs::path& short_designs, [[maybe_unused]] const fs::path& draft_model,
+         [[maybe_unused]] std::size_t speculative_tokens)
       : model_(model), timestamps_(timestamps), weights_(root / "model.safetensors"),
         tokenizer_(root / "vocab.json", root / "merges.txt", model.vocab_size),
         policy_(tokenizer_, root / "generation_config.json", model.vocab_size) {
 #ifdef ENGINE_ENABLE_HIP
     if (pure_hip) {
+      if (!draft_model.empty()) {
+        if (!Probe<kDistilV2>(draft_model.string()))
+          throw std::invalid_argument("--whisper-draft-model requires a compatible distil-large-v2 checkpoint");
+        const Tokenizer draft_tokenizer(draft_model / "vocab.json", draft_model / "merges.txt", model.vocab_size);
+        if (!tokenizer_.HasSameVocabulary(draft_tokenizer))
+          throw std::invalid_argument("Whisper draft and target must have identical token IDs");
+      }
       hip_ = std::make_unique<HipDecoder>(weights_, model.mel_bins, model.decoder_layers, model.vocab_size);
+      if (!draft_model.empty()) {
+        hip_->EnableSpeculation(draft_model / "model.safetensors", speculative_tokens);
+        speculation_.emplace(DecodePolicy::Speculation{
+            .block = speculative_tokens,
+            .prepare = [this] { hip_->PrepareDraft(); },
+            .draft_step = [this](std::uint32_t token) { return hip_->DraftStep(token); },
+            .verify = [this](std::span<const std::uint32_t> tokens) { return hip_->Verify(tokens); },
+            .rewind = [this](std::size_t position) { hip_->Rewind(position); }});
+      }
       return;
     }
 #else
@@ -250,6 +271,7 @@ class Runner final : public ext::AsrRunner {
       // Long recordings need model timestamp tokens to place the next
       // window even when the caller only asked for the transcript.
       const bool timed_decode = timestamps_ || mel.frames > Encoder::kFrames;
+      bool used_speculation = false;
       const DecodePolicy::Step step = [this](std::uint32_t token) {
 #ifdef ENGINE_ENABLE_HIP
         if (hip_) return hip_->Step(token);
@@ -277,7 +299,9 @@ class Runner final : public ext::AsrRunner {
 #endif
           npu_->decoder.Prepare(encoded);
         auto decoded = policy_.Run(step, result->language, request.context,
-                                   request.max_new_tokens, timed_decode ? rows : 0, cancelled);
+                                   request.max_new_tokens, timed_decode ? rows : 0, cancelled,
+                                   speculation_ ? &*speculation_ : nullptr);
+        used_speculation |= decoded.speculative_batches != 0;
         result->timings.text_decoder_ms += Ms(phase);
         result->language = decoded.language;
         if (!decoded.text.empty() && !result->text.empty() && decoded.text.front() != ' ' &&
@@ -310,7 +334,7 @@ class Runner final : public ext::AsrRunner {
         if (request.on_text && !request.on_text(result->text)) return fail("Whisper transcription cancelled");
       }
       if (!result->segments.empty()) result->segment_timestamp_source = ext::TranscriptionTimestampSource::kNative;
-      if (result->chunks) result->inference_provenance = Provenance(short_window);
+      if (result->chunks) result->inference_provenance = Provenance(short_window, used_speculation);
       result->decoded = result->text;
       result->timings.total_ms = Ms(start);
       return true;
@@ -323,13 +347,14 @@ class Runner final : public ext::AsrRunner {
   }
 
  private:
-  ext::TranscriptionInferenceProvenance Provenance(bool short_window) const {
+  ext::TranscriptionInferenceProvenance Provenance(bool short_window, [[maybe_unused]] bool speculative) const {
 #ifdef ENGINE_ENABLE_HIP
     if (hip_) {
       const auto& name = hip_->DeviceName();
       return {.source = "whisper_turbo",
               .audio_encoder = {"hip-bf16-gemm+flash64", "gpu", name, true, false},
-              .text_decoder = {"hip-bf16-prefill+w8a32-decode", "gpu", name, true, false}};
+              .text_decoder = {speculative ? "hip-bf16-prefill+w8a32-speculative" : "hip-bf16-prefill+w8a32-decode",
+                               "gpu", name, true, false}};
     }
 #endif
     const auto device = npu_->device.name();
@@ -356,6 +381,7 @@ class Runner final : public ext::AsrRunner {
   Weights weights_;
   Tokenizer tokenizer_;
   DecodePolicy policy_;
+  std::optional<DecodePolicy::Speculation> speculation_;
   std::unique_ptr<NpuStages> npu_;
 #ifdef ENGINE_ENABLE_HIP
   std::unique_ptr<HipDecoder> hip_;
@@ -380,6 +406,14 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
     const bool pure_hip = pure_hip_option && *pure_hip_option;
     if (model.hip_only && !pure_hip)
       throw std::invalid_argument("whisper-large-v2 requires --whisper-hip");
+    const auto* draft = ext::FindOption<std::string>(options.provider_options, "--whisper-draft-model");
+    const auto* block = ext::FindOption<std::int64_t>(options.provider_options, "--whisper-speculative-tokens");
+    if (draft && (&model != &kLargeV2 || !pure_hip || draft->empty()))
+      throw std::invalid_argument("--whisper-draft-model requires a distil-large-v2 directory and large-v2 --whisper-hip");
+    if (block && !draft)
+      throw std::invalid_argument("--whisper-speculative-tokens requires --whisper-draft-model");
+    if (block && *block != 2 && *block != 4)
+      throw std::invalid_argument("--whisper-speculative-tokens must be 2 or 4");
     const auto* encoder_option = ext::FindOption<std::string>(options.provider_options, "--whisper-encoder-attention");
     auto attention = EncoderAttention::kAmd;
     if (encoder_option) {
@@ -447,7 +481,8 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
     }
     const auto* timestamps = ext::FindOption<bool>(options.provider_options, "--whisper-timestamps");
     return std::make_unique<Runner>(model, root, dir, timestamps && *timestamps, cpu_attention, cpu_decoder,
-                                    hip_decoder, pure_hip, attention, short_designs);
+                                    hip_decoder, pure_hip, attention, short_designs,
+                                    draft ? fs::path(*draft) : fs::path{}, block ? static_cast<std::size_t>(*block) : 4);
   } catch (const std::exception& e) {
     if (error) *error = e.what();
     return nullptr;

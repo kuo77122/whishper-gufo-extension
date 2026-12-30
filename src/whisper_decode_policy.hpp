@@ -24,18 +24,27 @@ class DecodePolicy {
     std::vector<std::uint32_t> tokens;
     std::vector<Segment> segments;
     std::size_t advance_frames = 0;
+    std::size_t speculative_batches = 0;
     bool ended = false;
   };
 
   DecodePolicy(const Tokenizer& tokenizer, const std::filesystem::path& generation_config,
                std::size_t vocab_size);
   using Step = std::function<std::span<const float>(std::uint32_t)>;
+  struct Speculation {
+    std::size_t block;
+    std::function<void()> prepare;
+    Step draft_step;
+    std::function<std::span<const float>(std::span<const std::uint32_t>)> verify;
+    std::function<void(std::size_t)> rewind;
+  };
   bool HasLanguage(std::string_view language) const;
   // The caller prepares the decoder for each window. Segment times are in
   // 10 ms mel frames relative to this window; zero timed_frames is text-only.
   Result Run(const Step& step, std::string_view language, std::string_view context,
              std::size_t max_tokens, std::size_t timed_frames = 0,
-             const std::function<bool()>& cancelled = {}) const;
+             const std::function<bool()>& cancelled = {},
+             const Speculation* speculation = nullptr) const;
 
  private:
   const Tokenizer& tokenizer_;

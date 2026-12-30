@@ -71,6 +71,18 @@
     "commands": ["serve asr", "transcribe"],
     "providers": ["whisper-large-v3-turbo", "whisper-large-v2"],
     "help": "Run Whisper model stages on a gfx1151 GPU through HIP (required for large-v2; no NPU required)"
+  }, {
+    "name": "--whisper-draft-model",
+    "type": "path",
+    "commands": ["serve asr", "transcribe"],
+    "providers": ["whisper-large-v2"],
+    "help": "Directory containing distil-large-v2; enables speculative decoding for English on HIP"
+  }, {
+    "name": "--whisper-speculative-tokens",
+    "type": "integer",
+    "commands": ["serve asr", "transcribe"],
+    "providers": ["whisper-large-v2"],
+    "help": "Speculative verification block width: 2 or 4 (default: 4; requires --whisper-draft-model)"
   }],
   "models": [{
     "id": "whisper-large-v3-turbo",

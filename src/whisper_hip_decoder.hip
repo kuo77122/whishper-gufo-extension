@@ -1,6 +1,7 @@
 #include "whisper_hip_decoder.hpp"
 
 #include "hip_encoder_core.hpp"
+#include "hip_batch_projection.hpp"
 #include "whisper_weights.hpp"
 
 #include <algorithm>
@@ -52,9 +53,9 @@ struct WeightsSource {
 };
 }  // namespace
 
-struct GpuPrefill {
-  explicit GpuPrefill(Weights& w, int mel_bins, int layer_count)
-      : encoder(w, mel_bins), weights(layer_count), bias(layer_count) {
+struct CrossProjection {
+  explicit CrossProjection(Weights& w, int layer_count)
+      : weights(layer_count), bias(layer_count) {
     for (std::size_t i = 0; i < weights.size(); ++i) {
       const auto prefix = "model.decoder.layers." + std::to_string(i) + ".encoder_attn.";
       weights[i] = std::make_unique<Device<std::uint16_t>>(kCrossWidth * W);
@@ -63,6 +64,23 @@ struct GpuPrefill {
       bias[i]->load(w.Read(prefix + "v_proj.bias", {W}).data(), W);
     }
   }
+  void Prepare(const std::uint16_t* input, float* cross, ResidentDecoder& decoder,
+               Bf16Gemm& gemm, hipStream_t stream) {
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+      gemm.Run(weights[i]->ptr, input, cross, R, kCrossWidth, W, stream);
+      pack_cross<<<grid(R*W),256,0,stream>>>(cross, bias[i]->ptr, decoder.layers[i]->cross.ptr);
+    }
+    check(hipGetLastError());
+    check(hipStreamSynchronize(stream));
+  }
+
+  std::vector<std::unique_ptr<Device<std::uint16_t>>> weights;
+  std::vector<std::unique_ptr<Device<float>>> bias;
+};
+
+struct GpuPrefill {
+  explicit GpuPrefill(Weights& w, int mel_bins, int layer_count)
+      : encoder(w, mel_bins), projection(w, layer_count) {}
   void Encode(std::span<const float> window, hipStream_t stream) {
     encoder.Encode(window, gemm, stream);
     check(hipStreamSynchronize(stream));
@@ -70,20 +88,117 @@ struct GpuPrefill {
   void Prepare(ResidentDecoder& decoder) {
     const auto stream = decoder.queue.stream;
     as_bf16<<<grid(R*W),256,0,stream>>>(encoder.Output(), input.ptr, R*W);
-    for (std::size_t i = 0; i < weights.size(); ++i) {
-      gemm.Run(weights[i]->ptr, input.ptr, cross.ptr, R, kCrossWidth, W, stream);
-      pack_cross<<<grid(R*W),256,0,stream>>>(cross.ptr, bias[i]->ptr, decoder.layers[i]->cross.ptr);
-    }
-    check(hipGetLastError());
-    check(hipStreamSynchronize(stream));
+    projection.Prepare(input.ptr, cross.ptr, decoder, gemm, stream);
+  }
+  void PrepareDraft(CrossProjection& draft, ResidentDecoder& decoder, hipStream_t stream) {
+    draft.Prepare(input.ptr, cross.ptr, decoder, gemm, stream);
   }
 
   ResidentEncoder encoder;
   Bf16Gemm gemm;
-  std::vector<std::unique_ptr<Device<std::uint16_t>>> weights;
-  std::vector<std::unique_ptr<Device<float>>> bias;
+  CrossProjection projection;
   Device<std::uint16_t> input{R*W};
   Device<float> cross{R*kCrossWidth};
+};
+
+struct BatchVerifier {
+  BatchVerifier(ResidentDecoder& decoder, std::size_t size)
+      : gpu(decoder), block(size), input(size * W), positions(size),
+        norm(size * W), qkv(size * 3 * W), attn(size * W), hidden(size * F),
+        partial(HEADS * kCrossSplits * kPartialStride),
+        output(size * decoder.vocab.rows), host_input(size * W),
+        host_positions(size), host_output(size * decoder.vocab.rows) {
+    const auto stream = gpu.queue.stream;
+    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+    if (block == 2) Launch<2>();
+    else Launch<4>();
+    hipGraph_t captured{};
+    const auto end = hipStreamEndCapture(stream, &captured);
+    const auto status = end == hipSuccess
+        ? hipGraphInstantiate(&graph, captured, nullptr, nullptr, 0) : end;
+    if (captured) (void)hipGraphDestroy(captured);
+    check(status);
+  }
+
+  ~BatchVerifier() { if (graph) (void)hipGraphExecDestroy(graph); }
+
+  template<int Batch>
+  void Launch() {
+    const auto s = gpu.queue.stream;
+    for (const auto& layer : gpu.layers) {
+      const auto& l = *layer;
+      for (int b = 0; b < Batch; ++b)
+        l.self_norm.run(s, input.ptr + b*W, norm.ptr + b*W);
+      RunBatch<Batch, Epilogue::Plain>(l.qkv, s, norm.ptr, qkv.ptr);
+      for (int b = 0; b < Batch; ++b)
+        update_self<<<10,256,0,s>>>(qkv.ptr + b*3*W, l.qkv_bias.ptr,
+                                    l.self.ptr, positions.ptr + b);
+      for (int b = 0; b < Batch; ++b)
+        attention<false><<<HEADS,256,0,s>>>(qkv.ptr + b*3*W, l.self.ptr,
+                                             positions.ptr + b, attn.ptr + b*W);
+      RunBatch<Batch, Epilogue::Residual>(l.self_out, s, attn.ptr, input.ptr, l.self_bias.ptr);
+      for (int b = 0; b < Batch; ++b)
+        l.cross_norm.run(s, input.ptr + b*W, norm.ptr + b*W);
+      RunBatch<Batch, Epilogue::Bias>(l.cross_q, s, norm.ptr, attn.ptr, l.query_bias.ptr);
+      for (int b = 0; b < Batch; ++b) {
+        attention<true,true><<<dim3(HEADS,kCrossSplits),256,0,s>>>(
+            attn.ptr + b*W, l.cross.ptr, nullptr, partial.ptr);
+        merge_cross<<<HEADS,D,0,s>>>(partial.ptr, norm.ptr + b*W);
+      }
+      RunBatch<Batch, Epilogue::Residual>(l.cross_out, s, norm.ptr, input.ptr, l.cross_bias.ptr);
+      for (int b = 0; b < Batch; ++b)
+        l.ffn_norm.run(s, input.ptr + b*W, norm.ptr + b*W);
+      RunBatch<Batch, Epilogue::Gelu>(l.up, s, norm.ptr, hidden.ptr, l.up_bias.ptr);
+      RunBatchDown<Batch>(l, s, hidden.ptr, input.ptr);
+    }
+    for (int b = 0; b < Batch; ++b)
+      gpu.final_norm.run(s, input.ptr + b*W, norm.ptr + b*W);
+    RunBatch<Batch, Epilogue::Plain>(gpu.vocab, s, norm.ptr, output.ptr);
+  }
+
+  void Run() {
+    const auto s = gpu.queue.stream;
+    check(hipMemcpyAsync(input.ptr, host_input.data(), host_input.size()*sizeof(float),
+                         hipMemcpyHostToDevice, s));
+    check(hipMemcpyAsync(positions.ptr, host_positions.data(), host_positions.size()*sizeof(int),
+                         hipMemcpyHostToDevice, s));
+    check(hipGraphLaunch(graph, s));
+    check(hipGetLastError());
+    check(hipMemcpyAsync(host_output.data(), output.ptr, host_output.size()*sizeof(float),
+                         hipMemcpyDeviceToHost, s));
+    check(hipStreamSynchronize(s));
+  }
+
+  ResidentDecoder& gpu;
+  std::size_t block;
+  Device<float> input;
+  Device<int> positions;
+  Device<float> norm, qkv, attn, hidden, partial, output;
+  std::vector<float> host_input;
+  std::vector<int> host_positions;
+  std::vector<float> host_output;
+  hipGraphExec_t graph{};
+};
+
+struct DraftDecoder {
+  DraftDecoder(const std::filesystem::path& file, int vocab_size)
+      : weights(file), gpu(WeightsSource{weights, "model.decoder."}, 2, vocab_size),
+        projection(weights, 2),
+        positions(weights.Read("model.decoder.embed_positions.weight", {MAX_POS, W})),
+        logits(vocab_size) {
+    for (int i = 0; i < 2; ++i)
+      gpu.LoadLayer(i, WeightsSource{weights, "model.decoder.layers." + std::to_string(i) + "."});
+    gpu.CaptureGraph();
+  }
+
+  Weights weights;
+  ResidentDecoder gpu;
+  CrossProjection projection;
+  std::vector<float> positions;
+  std::vector<float> logits;
+  TokenInput input;
+  int position = MAX_POS;
+  bool prepared = false;
 };
 
 struct HipDecoder::Impl {
@@ -117,6 +232,8 @@ struct HipDecoder::Impl {
   ResidentDecoder gpu;
   std::optional<gufo::npu::BfpGemm> prefill;
   std::unique_ptr<GpuPrefill> resident;
+  std::unique_ptr<BatchVerifier> verifier;
+  std::unique_ptr<DraftDecoder> draft;
   std::vector<float> positions;
   std::unique_ptr<float[]> cross;
   std::vector<float> logits;
@@ -125,6 +242,7 @@ struct HipDecoder::Impl {
   TokenInput input;
   std::string device;
   int position = MAX_POS;
+  bool prepared = false;
 };
 
 HipDecoder::HipDecoder(gufo::npu::Device& device, Weights& weights)
@@ -136,6 +254,8 @@ HipDecoder::~HipDecoder() = default;
 void HipDecoder::Prepare(std::span<const float> encoder) {
   auto& d = *impl_;
   d.position = MAX_POS;
+  d.prepared = false;
+  if (d.draft) d.draft->prepared = false;
   if (!d.prefill) throw std::logic_error("Whisper HIP encoder output is GPU-resident");
   if (encoder.size() != CROSS * W)
     throw std::invalid_argument("Whisper decoder requires normalized [1500,1280] encoder output");
@@ -150,11 +270,14 @@ void HipDecoder::Prepare(std::span<const float> encoder) {
     d.gpu.SetCross(layer, {d.cross.get(), CROSS * kCrossWidth});
   }
   d.position = 0;
+  d.prepared = true;
 }
 
 void HipDecoder::Encode(std::span<const float> window) {
   auto& d = *impl_;
   d.position = MAX_POS;
+  d.prepared = false;
+  if (d.draft) d.draft->prepared = false;
   if (!d.resident) throw std::logic_error("Whisper HIP encoder was not selected");
   d.resident->Encode(window, d.gpu.queue.stream);
 }
@@ -162,8 +285,95 @@ void HipDecoder::Encode(std::span<const float> window) {
 void HipDecoder::PrepareResident() {
   auto& d = *impl_;
   if (!d.resident) throw std::logic_error("Whisper HIP encoder was not selected");
+  d.position = MAX_POS;
+  d.prepared = false;
+  if (d.draft) d.draft->prepared = false;
   d.resident->Prepare(d.gpu);
   d.position = 0;
+  d.prepared = true;
+}
+
+void HipDecoder::EnableSpeculation(const std::filesystem::path& draft_file, std::size_t block) {
+  auto& d = *impl_;
+  if (block != 2 && block != 4)
+    throw std::invalid_argument("Whisper verifier block must be 2 or 4");
+  if (!d.resident || d.gpu.layers.size() != 32)
+    throw std::logic_error("Whisper verifier requires the full HIP large-v2 decoder");
+  if (d.verifier) throw std::logic_error("Whisper speculation is already enabled");
+  auto draft = std::make_unique<DraftDecoder>(draft_file, static_cast<int>(d.logits.size()));
+  auto verifier = std::make_unique<BatchVerifier>(d.gpu, block);
+  d.draft = std::move(draft);
+  d.verifier = std::move(verifier);
+}
+
+void HipDecoder::PrepareDraft() {
+  auto& d = *impl_;
+  if (!d.draft) throw std::logic_error("Whisper speculation is not enabled");
+  if (!d.prepared || !d.resident)
+    throw std::logic_error("Whisper draft requires a prepared resident encoder window");
+  auto& draft = *d.draft;
+  draft.prepared = false;
+  draft.position = MAX_POS;
+  d.resident->PrepareDraft(draft.projection, draft.gpu, d.gpu.queue.stream);
+  draft.position = 0;
+  draft.prepared = true;
+}
+
+std::span<const float> HipDecoder::DraftStep(std::uint32_t token) {
+  auto& d = *impl_;
+  if (!d.draft || !d.draft->prepared || d.draft->position >= MAX_POS)
+    throw std::runtime_error("Whisper draft requires a prepared window and a free token position");
+  auto& draft = *d.draft;
+  draft.weights.ReadRow(kEmbedding, draft.logits.size(), token, draft.input.hidden);
+  const auto* pos = draft.positions.data() + draft.position * W;
+  for (int i = 0; i < W; ++i) draft.input.hidden[i] += pos[i];
+  draft.input.position = draft.position;
+  try {
+    draft.gpu.Step(draft.input, draft.logits.data());
+  } catch (...) {
+    draft.position = MAX_POS;
+    draft.prepared = false;
+    throw;
+  }
+  ++draft.position;
+  return draft.logits;
+}
+
+void HipDecoder::Rewind(std::size_t position) {
+  auto& d = *impl_;
+  if (!d.draft || !d.prepared || !d.draft->prepared ||
+      position > static_cast<std::size_t>(d.position) ||
+      position > static_cast<std::size_t>(d.draft->position))
+    throw std::invalid_argument("Whisper rewind requires a valid prefix in both decoders");
+  d.position = static_cast<int>(position);
+  d.draft->position = static_cast<int>(position);
+}
+
+std::span<const float> HipDecoder::Verify(std::span<const std::uint32_t> tokens) {
+  auto& d = *impl_;
+  if (!d.verifier) throw std::logic_error("Whisper verifier is not configured");
+  auto& verifier = *d.verifier;
+  if (tokens.size() != verifier.block)
+    throw std::invalid_argument("Whisper verifier token count must match its configured block");
+  if (d.position > MAX_POS - static_cast<int>(verifier.block))
+    throw std::runtime_error("Whisper decoder requires a prepared window and free token positions");
+  for (std::size_t b = 0; b < verifier.block; ++b) {
+    auto row = std::span(verifier.host_input).subspan(b*W, W);
+    d.weights.ReadRow(kEmbedding, d.logits.size(), tokens[b], row);
+    const auto* pos = d.positions.data() + (d.position + b)*W;
+    for (int i = 0; i < W; ++i) row[i] += pos[i];
+    verifier.host_positions[b] = d.position + static_cast<int>(b);
+  }
+  try {
+    verifier.Run();
+  } catch (...) {
+    d.position = MAX_POS;
+    d.prepared = false;
+    if (d.draft) d.draft->prepared = false;
+    throw;
+  }
+  d.position += static_cast<int>(verifier.block);
+  return verifier.host_output;
 }
 
 std::span<const float> HipDecoder::Step(std::uint32_t token) {
@@ -178,6 +388,8 @@ std::span<const float> HipDecoder::Step(std::uint32_t token) {
     d.gpu.Step(d.input, d.logits.data());
   } catch (...) {
     d.position = MAX_POS;
+    d.prepared = false;
+    if (d.draft) d.draft->prepared = false;
     throw;
   }
   ++d.position;

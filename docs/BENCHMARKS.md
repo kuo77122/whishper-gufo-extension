@@ -121,3 +121,26 @@ python3 bench/xdna2_http.py "$BACKEND" "$ASR_ENDPOINT" "$AUDIO_FILE" \
 ```
 
 The tool reports the median and nearest-rank P95 and rejects missing or unstable transcript segments. The [JFK fixture](https://github.com/ggml-org/whisper.cpp/blob/v1.8.4/samples/jfk.wav) used here is the 11.00-second WAV with SHA-256 `59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e`. The other two inputs are local synthetic-English fixtures; they are not bundled.
+
+## Speed: large-v2 speculative decoding on HIP
+
+Gufo v0.45.0 ran the pinned `whisper-large-v2` target and `distil-large-v2` draft on Radeon 8060S (`gfx1151`). The draft shares the target encoder. These are CLI medians from five measured runs after two warmups, including audio decode, encoding, drafting, and verification but excluding model loading. The inputs were Gufo's `clear-english-voice.wav` fixture (10.0 s) and the [second LibriSpeech sample from the draft model card](https://cdn-media.huggingface.co/speech_samples/sample2.flac) (14.2 s, converted to 16 kHz mono PCM).
+
+| Audio | Timestamps | Greedy | SD ×2 | SD ×4 | ×4 speedup |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Gufo fixture | On | 528.0 ms | 501.3 ms | 496.5 ms | 1.06× |
+| LibriSpeech | On | 717.6 ms | 604.8 ms | 523.8 ms | 1.37× |
+| Gufo fixture | Off | 462.5 ms | — | 425.1 ms | 1.09× |
+
+The instrumented runs also measured the draft and verifier separately with timestamps. Draft time includes its cross-attention KV prefill and token steps. Target verification time does not include the target's prefill or single-token steps. A draft guess excludes the known first token of a block; unused positions count all computed target positions after the committed prefix.
+
+| Audio | Width | Accepted draft guesses | Unused verification positions | Draft | Target verification |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Gufo fixture | 2 | 14 / 23 | 9 / 46 | 39.5 ms | 268.1 ms |
+| Gufo fixture | 4 | 22 / 45 | 23 / 60 | 53.4 ms | 248.6 ms |
+| LibriSpeech | 2 | 26 / 30 | 4 / 60 | 58.9 ms | 351.3 ms |
+| LibriSpeech | 4 | 41 / 47 | 7 / 64 | 61.6 ms | 266.1 ms |
+
+Both widths preserved the greedy transcripts, segment timestamps, and token counts on the tested clips. The probes changed ×4 decoder latency by less than 0.3% compared with the uninstrumented build. Width 4 was faster than width 2 on both timestamped samples, but the gain depended on how often the draft matched the target. Replaying known-correct tokens without running the draft is an upper-bound experiment, not a measurement of speculative decoding.
+
+To compare configurations on another clip, use the [speculative decoding command in the README](../README.md#optional-speculative-decoding) with `--warmup 2 --repeat 5`. Keep `--whisper-timestamps` and the input fixed; omit both speculative options for the greedy baseline.

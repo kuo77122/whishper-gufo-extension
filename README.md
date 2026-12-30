@@ -81,6 +81,18 @@ build/whisper/gufo transcribe "${AUDIO_FILE:?}" --model "${WHISPER_MODEL_DIR:?}"
 
 Use the same model and backend options with `gufo serve asr` for `/v1/audio/transcriptions`. Select a backend explicitly: passing only `--model` does not select either recipe above.
 
+## Optional speculative decoding
+
+For English with `whisper-large-v2` on HIP, set `WHISPER_DRAFT_DIR` to a directory containing `config.json`, `model.safetensors`, `vocab.json`, `merges.txt`, and `added_tokens.json` from the [pinned distil-large-v2 checkpoint](https://huggingface.co/distil-whisper/distil-large-v2/tree/d40498c230e09709e98baad30dc0a6de44c67400) (1.5 GB). Continue using the full large-v2 checkpoint as `WHISPER_MODEL_DIR`.
+
+```sh
+build/whisper/gufo transcribe "${AUDIO_FILE:?}" --model "${WHISPER_MODEL_DIR:?}" \
+  --whisper-hip --whisper-draft-model "${WHISPER_DRAFT_DIR:?}" \
+  --whisper-speculative-tokens 4 --whisper-timestamps --format json
+```
+
+Omit `--whisper-draft-model` to use the original decoder. Pass `2` or `4` to set how many positions large-v2 verifies per batch; the default is `4`. With an explicit or auto-detected language other than English, Gufo uses large-v2 alone. The same flags work with `gufo serve asr`. See the [HIP speculative decoding measurements](docs/BENCHMARKS.md#speed-large-v2-speculative-decoding-on-hip) and the [notes on extending this to Mandarin and Taigi](docs/speculative-decoding-zh-taigi.md).
+
 ## Build the NPU design
 
 Use [MLIR-AIR `4dbd31a`](https://github.com/Xilinx/mlir-air/tree/4dbd31a) and its matching Python wheel, MLIR-AIE `1.5.1.dev94+g8433b9a`, and Peano `23.0.0.2026122801+124df958`. Activate that Python environment, put `xclbinutil` on `PATH`, and set `MLIR_AIE_INSTALL_DIR` and `PEANO_INSTALL_DIR` to the two toolchain directories. From the extension checkout, run:
