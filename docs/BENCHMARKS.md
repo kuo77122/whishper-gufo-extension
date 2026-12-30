@@ -103,6 +103,24 @@ Concurrency P50 is the median client time per request. Model execution is serial
 
 Use `python3 bench/registry_asr.py --help` for reproduction options. Pass a directory of the six locked model files you own, with no other processes using them and process mappings visible in the benchmark environment. The runner aborts rather than reporting a warm load if cache eviction can't be verified. Point `--gufo` at the installed-module launcher and pass the exact Gufo and measured extension revisions. Transcripts, memory samples, cache evidence, and server logs stay local; only `benchmarks.json` is published.
 
+### NPU + CPU: system memory diagnostics
+
+This separate test estimates how much system memory headroom transcription uses. It does not fill the registry's NPU device-memory field, which remains unsupported because the NPU counters are not comparable to HIP's device-global counter.
+
+On the same Strix Halo host and measured SDK module revision, we primed the model-file page cache, then launched five fresh NPU + CPU servers in sequence. Each server processed five sequential requests using the same 10-second fixture. No other inference model was resident during the test. We sampled host and server counters every 50 ms from two seconds before launch until two seconds after shutdown.
+
+| Metric | Median of five per-run peaks | Range |
+| --- | ---: | ---: |
+| System `MemAvailable` drop during transcription | 1.72 GiB | 1.42–1.85 GiB |
+| XDNA2 DRM client buffer allocations | 1.45 GiB | Same in all runs |
+| Gufo process RSS high-water mark | 2.003 GiB | 2.002–2.004 GiB |
+
+- **System headroom:** For each run, subtract the lowest `/proc/meminfo` `MemAvailable` seen during the five requests from the median of the two-second prelaunch baseline. This is an estimate of the whole system's change in available RAM, not an isolated process measurement.
+- **XDNA2 buffers:** At each sample, sum `drm-total-memory` from the server's `amdxdna` entries in `/proc/<pid>/fdinfo/`, counting each `drm-client-id` once per device. The peak was 1,552,031,744 bytes across two clients in every run; the driver reported no shared buffers at the peak.
+- **Server RSS:** Use `VmHWM` from `/proc/<pid>/status`, the high-water mark over the server's lifetime.
+
+DRM buffer allocations stayed constant while system headroom varied. These counters can overlap on unified memory; do not add them. The test does not establish cold-cache memory requirements or headroom with an LLM running concurrently.
+
 ## Speed: warm HTTP transcription
 
 These are historical comparisons, separate from the installed-module registry refresh. The host is an AMD Ryzen AI MAX+ 395 with Radeon 8060S (`gfx1151`), on Linux `7.3.11-300.fc45.x86_64`, in the platform's performance mode. Requests were sent one at a time over loopback, in separate server runs. Timing starts at the client and includes upload, inference and response download, but excludes model loading. All paths use Whisper large-v3-turbo, English and timestamped `verbose_json`; weight formats and decoding implementations differ. The ratios compare complete application paths, not isolated devices or matched-precision kernels.
