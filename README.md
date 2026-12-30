@@ -83,15 +83,20 @@ Use the same model and backend options with `gufo serve asr` for `/v1/audio/tran
 
 ## Optional speculative decoding
 
-For English with `whisper-large-v2` on HIP, set `WHISPER_DRAFT_DIR` to a directory containing `config.json`, `model.safetensors`, `vocab.json`, `merges.txt`, and `added_tokens.json` from the [pinned distil-large-v2 checkpoint](https://huggingface.co/distil-whisper/distil-large-v2/tree/d40498c230e09709e98baad30dc0a6de44c67400) (1.5 GB). Continue using the full large-v2 checkpoint as `WHISPER_MODEL_DIR`.
+For `whisper-large-v2` on HIP, choose a draft checkpoint:
+
+- **English:** [distil-large-v2](https://huggingface.co/distil-whisper/distil-large-v2/tree/d40498c230e09709e98baad30dc0a6de44c67400) (1.5 GB). Supports text-only and timestamped transcription.
+- **Mandarin or Japanese:** [multilingual whisper-base](https://huggingface.co/openai/whisper-base/tree/e37978b90ca9030d5170a5c07aadb050351a65bb) (290 MB). Supports text-only clips up to 30 seconds. Do not use `whisper-base.en`.
+
+Set `WHISPER_DRAFT_DIR` to a directory containing `config.json`, `model.safetensors`, `vocab.json`, `merges.txt`, and `added_tokens.json` from that checkpoint. Keep `WHISPER_MODEL_DIR` pointed at the full large-v2 checkpoint. For example, run Japanese transcription with multilingual Base:
 
 ```sh
 build/whisper/gufo transcribe "${AUDIO_FILE:?}" --model "${WHISPER_MODEL_DIR:?}" \
   --whisper-hip --whisper-draft-model "${WHISPER_DRAFT_DIR:?}" \
-  --whisper-speculative-tokens 4 --whisper-timestamps --format json
+  --whisper-speculative-tokens 4 --language ja --format json
 ```
 
-Omit `--whisper-draft-model` to use the original decoder. Pass `2` or `4` to set how many positions large-v2 verifies per batch; the default is `4`. With an explicit or auto-detected language other than English, Gufo uses large-v2 alone. The same flags work with `gufo serve asr`. See the [HIP speculative decoding measurements](docs/BENCHMARKS.md#speed-large-v2-speculative-decoding-on-hip) and the [notes on extending this to Mandarin and Taigi](docs/speculative-decoding-zh-taigi.md).
+Omit `--whisper-draft-model` to use large-v2 alone. Set `--whisper-speculative-tokens` to `2` or `4` to choose the verification batch width; the default is `4`. Gufo uses large-v2 alone when the selected or detected language does not match the draft. With Base, `--whisper-timestamps` or a clip requiring multiple windows also uses large-v2 alone. The same draft flags work with `gufo serve asr`. See the [HIP speculative decoding measurements](docs/BENCHMARKS.md#speed-large-v2-speculative-decoding-on-hip) and the [notes on Mandarin and Taigi](docs/speculative-decoding-zh-taigi.md).
 
 ## Build the NPU design
 

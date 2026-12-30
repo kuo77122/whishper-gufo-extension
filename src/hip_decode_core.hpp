@@ -41,6 +41,7 @@ struct Stream {
 };
 constexpr int W=1280, F=5120, HEADS=20, D=64, CROSS=1500, VOCAB=51866, MAX_POS=448;
 
+template<int W=1280>
 __global__ void layer_norm(const float* x,const float* scale,const float* bias,float* y) {
   const int lane=threadIdx.x;
   float mean=0;
@@ -54,11 +55,13 @@ __global__ void layer_norm(const float* x,const float* scale,const float* bias,f
   for(int i=lane;i<W;i+=32)y[i]=(x[i]-mean)*inv*scale[i]+bias[i];
 }
 
-struct TokenInput {
+template<int W> struct TokenInputFor {
   float hidden[W];
   int position;
 };
+using TokenInput = TokenInputFor<W>;
 
+template<int W=1280>
 __global__ void update_self(float* qkv,const float* bias,float* cache,const int* pos) {
   const int i=blockIdx.x*blockDim.x+threadIdx.x;
   if (i>=2*W) return;
@@ -75,31 +78,38 @@ template<bool Max> __device__ float combine(float a,float b) {
   else return a+b;
 }
 
-template<bool Max> __device__ float reduce_attention(float value,float* tmp,float& result) {
+template<bool Max,int Queries>
+__device__ void reduce_attention(float (&values)[Queries],float (&tmp)[Queries][256],
+                                 float (&result)[Queries]) {
   const int t=threadIdx.x;
-  tmp[t]=value;
+#pragma unroll
+  for(int b=0;b<Queries;++b) tmp[b][t]=values[b];
   __syncthreads();
   if(t<32) {
-    // Preserve the original stride-128, -64 and -32 tree before the
-    // final wave-local reductions, without barriers between those stages.
-    const float a=combine<Max>(tmp[t],tmp[t+128]);
-    const float b=combine<Max>(tmp[t+64],tmp[t+192]);
-    const float c=combine<Max>(tmp[t+32],tmp[t+160]);
-    const float d=combine<Max>(tmp[t+96],tmp[t+224]);
-    value=combine<Max>(combine<Max>(a,b),combine<Max>(c,d));
-    for(int step=16;step;step/=2)
-      value=combine<Max>(value,__shfl_down(value,step,32));
-    if(t==0) result=value;
+#pragma unroll
+    for(int i=0;i<Queries;++i) {
+      // Keep each query's original stride-128, -64 and -32 reduction tree.
+      const auto* row=tmp[i];
+      const float a=combine<Max>(row[t],row[t+128]);
+      const float b=combine<Max>(row[t+64],row[t+192]);
+      const float c=combine<Max>(row[t+32],row[t+160]);
+      const float d=combine<Max>(row[t+96],row[t+224]);
+      float value=combine<Max>(combine<Max>(a,b),combine<Max>(c,d));
+      for(int step=16;step;step/=2) value=combine<Max>(value,__shfl_down(value,step,32));
+      if(t==0) result[i]=value;
+    }
   }
   __syncthreads();
-  return result;
+#pragma unroll
+  for(int b=0;b<Queries;++b) values[b]=result[b];
 }
 
-template<bool Split,bool HeadMajor=false>
+template<bool Split,bool HeadMajor=false,int W=1280,int Queries=1>
 __global__ void attention(const float* q,const float* cache,const int* pos,float* output) {
+  static_assert(Queries == 1 || (Split && HeadMajor && Queries == 2));
   constexpr int block=256, stride=HeadMajor ? D : 2*W;
-  __shared__ float tmp[block], peak, mass;
-  __shared__ float scores[Split ? kCrossChunk : MAX_POS];
+  __shared__ float tmp[Queries][block], peak[Queries], mass[Queries];
+  __shared__ float scores[Queries][Split ? kCrossChunk : MAX_POS];
   const int t=threadIdx.x, lane=t%32, wave=t/32, head=blockIdx.x*D;
   int keys, first=0;
   if constexpr(Split) {
@@ -110,39 +120,67 @@ __global__ void attention(const float* q,const float* cache,const int* pos,float
   }
   const auto* kbase=cache+first*stride+(HeadMajor ? 2*CROSS*head : head);
   const auto* vbase=kbase+(HeadMajor ? CROSS*D : W);
-  const float q0 = q[head+lane], q1 = q[head+lane+32];
+  const int query=blockIdx.z*Queries;
+  float q0[Queries], q1[Queries];
+#pragma unroll
+  for(int b=0;b<Queries;++b) {
+    q0[b]=q[(query+b)*W+head+lane];
+    q1[b]=q[(query+b)*W+head+lane+32];
+  }
+  // All queries in the group attend to the same audio K/V.
   for(int k=wave;k<keys;k+=block/32) {
     const auto* key=kbase+k*stride;
-    float dot=fmaf(q0,key[lane],q1*key[lane+32]);
-    for(int step=16;step;step/=2) dot+=__shfl_down(dot,step,32);
-    if(lane==0)scores[k]=dot*0.125f;
+    const float k0=key[lane], k1=key[lane+32];
+#pragma unroll
+    for(int b=0;b<Queries;++b) {
+      float dot=fmaf(q0[b],k0,q1[b]*k1);
+      for(int step=16;step;step/=2) dot+=__shfl_down(dot,step,32);
+      if(lane==0) scores[b][k]=dot*0.125f;
+    }
   }
   __syncthreads();
-  float maximum=-INFINITY;
-  for(int k=t;k<keys;k+=block)maximum=fmaxf(maximum,scores[k]);
-  maximum=reduce_attention<true>(maximum,tmp,peak);
-  float sum=0;
-  for(int k=t;k<keys;k+=block) {const float value=expf(scores[k]-maximum);scores[k]=value;sum+=value;}
-  sum=reduce_attention<false>(sum,tmp,mass);
+  float maximum[Queries], sum[Queries]={};
+#pragma unroll
+  for(int b=0;b<Queries;++b) {
+    maximum[b]=-INFINITY;
+    for(int k=t;k<keys;k+=block) maximum[b]=fmaxf(maximum[b],scores[b][k]);
+  }
+  reduce_attention<true>(maximum,tmp,peak);
+#pragma unroll
+  for(int b=0;b<Queries;++b) {
+    for(int k=t;k<keys;k+=block) {
+      const float value=expf(scores[b][k]-maximum[b]);
+      scores[b][k]=value;
+      sum[b]+=value;
+    }
+  }
+  reduce_attention<false>(sum,tmp,mass);
   if(t<D) {
-    float out=0;
-    for(int k=0;k<keys;++k)out=fmaf(scores[k],vbase[k*stride+t],out);
+    float out[Queries]={};
+    for(int k=0;k<keys;++k) {
+      const float value=vbase[k*stride+t];
+#pragma unroll
+      for(int b=0;b<Queries;++b) out[b]=fmaf(scores[b][k],value,out[b]);
+    }
     if constexpr (Split) {
-      const auto offset = (blockIdx.x * kCrossSplits + blockIdx.y) * kPartialStride;
-      output[offset+t] = out;
-      if (t == 0) {
-        output[offset+D] = maximum;
-        output[offset+D+1] = sum;
+#pragma unroll
+      for(int b=0;b<Queries;++b) {
+        const auto offset = (((query+b)*(W/D)+blockIdx.x)*kCrossSplits+blockIdx.y)*kPartialStride;
+        output[offset+t]=out[b];
+        if(t==0) {
+          output[offset+D]=maximum[b];
+          output[offset+D+1]=sum[b];
+        }
       }
     } else {
-      output[head+t]=out/sum;
+      output[head+t]=out[0]/sum[0];
     }
   }
 }
 
 __global__ void merge_cross(const float* partial, float* output) {
   const int head = blockIdx.x, channel = threadIdx.x;
-  partial += head * kCrossSplits * kPartialStride;
+  partial += (blockIdx.y * gridDim.x + head) * kCrossSplits * kPartialStride;
   float maximum = -INFINITY;
   for (int i = 0; i < kCrossSplits; ++i)
     maximum = fmaxf(maximum, partial[i*kPartialStride+D]);
@@ -153,20 +191,21 @@ __global__ void merge_cross(const float* partial, float* output) {
     numerator = fmaf(shard[channel], correction, numerator);
     mass = fmaf(shard[D+1], correction, mass);
   }
-  output[head*D+channel] = numerator/mass;
+  output[(blockIdx.y * gridDim.x + head)*D+channel] = numerator/mass;
 }
 
-struct Norm {
+template<int W> struct NormFor {
   Device<float> scale{W},bias{W};
   template<class Source>
-  Norm(Source& from, const std::string& name) {
+  NormFor(Source& from, const std::string& name) {
     scale.load(from(name+"_w", W, 0).data(), W);
     bias.load(from(name+"_b", W, 0).data(), W);
   }
   void run(hipStream_t s,const float* x,float* y) const {
-    layer_norm<<<1,32,0,s>>>(x,scale.ptr,bias.ptr,y);
+    layer_norm<W><<<1,32,0,s>>>(x,scale.ptr,bias.ptr,y);
   }
 };
+using Norm = NormFor<W>;
 
 enum class Epilogue { Plain, Bias, Residual, Gelu };
 
@@ -247,13 +286,15 @@ struct Matrix {
   }
 };
 
-struct Layer {
-  Norm self_norm,cross_norm,ffn_norm;
+template<int W> struct LayerFor {
+  static_assert(W == 512 || W == 1280);
+  static constexpr int F = 4*W;
+  NormFor<W> self_norm,cross_norm,ffn_norm;
   Matrix qkv,self_out,cross_q,cross_out,up,down;
   Device<float> qkv_bias{3*W},self_bias{W},query_bias{W},cross_bias{W},up_bias{F},down_bias{W};
   Device<float> self{MAX_POS*2*W},cross{CROSS*2*W};
   template<class Source>
-  explicit Layer(Source& from)
+  explicit LayerFor(Source& from)
       : self_norm(from, "self_norm"), cross_norm(from, "cross_norm"), ffn_norm(from, "ffn_norm"),
         qkv(from("self_qkv_w", 3*W, W), 3*W, W), self_out(from("self_out_w", W, W), W, W),
         cross_q(from("cross_q_w", W, W), W, W), cross_out(from("cross_out_w", W, W), W, W),
@@ -267,25 +308,29 @@ struct Layer {
   }
 };
 
-class ResidentDecoder {
+using Layer = LayerFor<W>;
+
+template<int W> class ResidentDecoderFor {
+  static_assert(W == 512 || W == 1280);
+  static constexpr int F = 4*W, HEADS = W/D;
  public:
   Stream queue;
-  std::vector<std::unique_ptr<Layer>> layers;
-  Norm final_norm;
+  std::vector<std::unique_ptr<LayerFor<W>>> layers;
+  NormFor<W> final_norm;
   Matrix vocab;
-  Device<TokenInput> token{1};
+  Device<TokenInputFor<W>> token{1};
   Device<float> norm{W},qkv{3*W},attn{W},hidden{F},logits,
                 cross_partial{HEADS * kCrossSplits * kPartialStride};
   template<class Source>
-  explicit ResidentDecoder(Source from, int layer_count, int vocab_size)
+  explicit ResidentDecoderFor(Source from, int layer_count, int vocab_size)
       : queue((RequireDevice(), Stream{})), layers(layer_count), final_norm(from, "final_norm"),
         vocab(from("token_w", vocab_size, W), vocab_size, W), logits(vocab_size) {}
   template<class Source>
-  void LoadLayer(int layer, Source from) { layers.at(layer) = std::make_unique<Layer>(from); }
+  void LoadLayer(int layer, Source from) { layers.at(layer) = std::make_unique<LayerFor<W>>(from); }
   void SetCross(int layer, std::span<const float> cache) {
     layers.at(layer)->cross.load(cache.data(), cache.size());
   }
-  ~ResidentDecoder() { if (graph_) (void)hipGraphExecDestroy(graph_); }
+  ~ResidentDecoderFor() { if (graph_) (void)hipGraphExecDestroy(graph_); }
 
   void CaptureGraph() {
     // Layer buffers are stable, and both the embedding and position arrive in
@@ -293,8 +338,12 @@ class ResidentDecoder {
     check(hipStreamBeginCapture(queue.stream, hipStreamCaptureModeThreadLocal));
     // Split the bandwidth-limited large-v2 projection. Keep Turbo's smaller
     // four-layer working set on the original path.
-    if (layers.size()==32) LaunchKernels<true,true>();
-    else LaunchKernels<true>();
+    if constexpr (W == 1280) {
+      if (layers.size()==32) LaunchKernels<true,true>();
+      else LaunchKernels<true>();
+    } else {
+      LaunchKernels<true>();
+    }
     hipGraph_t graph{};
     const auto end = hipStreamEndCapture(queue.stream, &graph);
     const auto status = end == hipSuccess ? hipGraphInstantiate(&graph_, graph, nullptr, nullptr, 0) : end;
@@ -302,7 +351,7 @@ class ResidentDecoder {
     check(status);
   }
 
-  void Step(const TokenInput& input, float* output) {
+  void Step(const TokenInputFor<W>& input, float* output) {
     const auto s=queue.stream;
     check(hipMemcpyAsync(token.ptr,&input,sizeof(input),hipMemcpyHostToDevice,s));
     if (graph_) check(hipGraphLaunch(graph_,s));
@@ -322,23 +371,23 @@ class ResidentDecoder {
       const auto& l=*layer;
       l.self_norm.run(s,x,norm.ptr);
       l.qkv.run(s,norm.ptr,qkv.ptr);
-      update_self<<<10,256,0,s>>>(qkv.ptr,l.qkv_bias.ptr,l.self.ptr,pos);
-      attention<false><<<HEADS,256,0,s>>>(qkv.ptr,l.self.ptr,pos,attn.ptr);
-      l.self_out.run<Epilogue::Residual>(s,attn.ptr,x,l.self_bias.ptr);
+      update_self<W><<<(2*W+255)/256,256,0,s>>>(qkv.ptr,l.qkv_bias.ptr,l.self.ptr,pos);
+      attention<false,false,W><<<HEADS,256,0,s>>>(qkv.ptr,l.self.ptr,pos,attn.ptr);
+      l.self_out.template run<Epilogue::Residual>(s,attn.ptr,x,l.self_bias.ptr);
       l.cross_norm.run(s,x,norm.ptr);
-      l.cross_q.run<Epilogue::Bias>(s,norm.ptr,qkv.ptr,l.query_bias.ptr);
-      attention<true,HeadMajor><<<dim3(HEADS,kCrossSplits),256,0,s>>>(
+      l.cross_q.template run<Epilogue::Bias>(s,norm.ptr,qkv.ptr,l.query_bias.ptr);
+      attention<true,HeadMajor,W><<<dim3(HEADS,kCrossSplits),256,0,s>>>(
           qkv.ptr,l.cross.ptr,nullptr,cross_partial.ptr);
       merge_cross<<<HEADS,D,0,s>>>(cross_partial.ptr,attn.ptr);
-      l.cross_out.run<Epilogue::Residual>(s,attn.ptr,x,l.cross_bias.ptr);
+      l.cross_out.template run<Epilogue::Residual>(s,attn.ptr,x,l.cross_bias.ptr);
       l.ffn_norm.run(s,x,norm.ptr);
-      l.up.run<Epilogue::Gelu>(s,norm.ptr,hidden.ptr,l.up_bias.ptr);
+      l.up.template run<Epilogue::Gelu>(s,norm.ptr,hidden.ptr,l.up_bias.ptr);
       if constexpr(SplitDown) {
         project_down_split4<<<W/kDownRowsPerBlock,kDownWaves*32,0,s>>>(
             reinterpret_cast<const std::uint32_t*>(l.down.w.ptr),l.down.scale.ptr,
             reinterpret_cast<const float4*>(hidden.ptr),x,l.down_bias.ptr);
       } else {
-        l.down.run<Epilogue::Residual>(s,hidden.ptr,x,l.down_bias.ptr);
+        l.down.template run<Epilogue::Residual>(s,hidden.ptr,x,l.down_bias.ptr);
       }
     }
     final_norm.run(s,x,norm.ptr);
@@ -347,4 +396,5 @@ class ResidentDecoder {
 
   hipGraphExec_t graph_{};
 };
+using ResidentDecoder = ResidentDecoderFor<W>;
 }  // namespace whisper_turbo::hip_decode

@@ -11,6 +11,7 @@
 
 namespace whisper_turbo {
 class Tokenizer;
+enum class DraftModel { kDistilLargeV2, kBase };
 
 class DecodePolicy {
  public:
@@ -32,6 +33,7 @@ class DecodePolicy {
                std::size_t vocab_size);
   using Step = std::function<std::span<const float>(std::uint32_t)>;
   struct Speculation {
+    DraftModel model;
     std::size_t block;
     std::function<void()> prepare;
     Step draft_step;

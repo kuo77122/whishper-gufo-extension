@@ -22,7 +22,7 @@ __device__ std::uint16_t bf16(float x) {
   auto u=__float_as_uint(x);
   return (u+0x7fff+((u>>16)&1))>>16;
 }
-__global__ void flash64(const std::uint16_t* q,const std::uint16_t* k,const std::uint16_t* v,float* out,int rows) {
+template<int W> __global__ void flash64(const std::uint16_t* q,const std::uint16_t* k,const std::uint16_t* v,float* out,int rows) {
   __shared__ float score[Q][K], hi[Q], normal[Q], correction[Q];
   __shared__ alignas(16) std::uint16_t prob[Q][K], vt[D][K];
   const int tid=threadIdx.x, lane=tid%32, group=tid/32;
@@ -89,7 +89,7 @@ __global__ void flash64(const std::uint16_t* q,const std::uint16_t* k,const std:
   }
 }
 constexpr int R=1500;
-template<class T> __global__ void norm_rows(const float* x,const float* scale,const float* bias,T* y) {
+template<int W, class T> __global__ void norm_rows(const float* x,const float* scale,const float* bias,T* y) {
   const int row=blockIdx.x,lane=threadIdx.x;
   x+=row*W;y+=row*W;
   float mean=0;
@@ -106,7 +106,7 @@ template<class T> __global__ void norm_rows(const float* x,const float* scale,co
     else y[i]=bf16(z);
   }
 }
-__global__ void pack_qkv(const float* x,const float* b,std::uint16_t* q,std::uint16_t* k,std::uint16_t* v) {
+template<int W> __global__ void pack_qkv(const float* x,const float* b,std::uint16_t* q,std::uint16_t* k,std::uint16_t* v) {
   const int i=blockIdx.x*blockDim.x+threadIdx.x;
   if(i>=R*W)return;
   const int row=i/W, col=i%W;
@@ -117,18 +117,20 @@ __global__ void as_bf16(const float* x,std::uint16_t* y,int n) {
   const int i=blockIdx.x*blockDim.x+threadIdx.x;
   if(i<n)y[i]=bf16(x[i]);
 }
-__global__ void residual(const float* a,const float* b,const float* bias,float* dest) {
+template<int W> __global__ void residual(const float* a,const float* b,const float* bias,float* dest) {
   const int i=blockIdx.x*blockDim.x+threadIdx.x;
   if(i<R*W)dest[i]=a[i]+(b[i]+bias[i%W]);
 }
-__global__ void gelu_bf16(const float* x,const float* bias,std::uint16_t* y) {
+template<int W> __global__ void gelu_bf16(const float* x,const float* bias,std::uint16_t* y) {
+  constexpr int F=4*W;
   const int i=blockIdx.x*blockDim.x+threadIdx.x;
   if(i<R*F){const float v=x[i]+bias[i%F]; y[i]=bf16(0.5f*v*(1.0f+erff(v*0.7071067811865476f)));}
 }
 constexpr int frames=3000;
 // Convert [frame, K/V, head, channel] to [head, K/V, frame, channel]
 // so successive decoder reads of a single head stay contiguous.
-__global__ void pack_cross(const float* source,const float* bias,float* cache) {
+template<int Width = W> __global__ void pack_cross(const float* source,const float* bias,float* cache) {
+  constexpr int W=Width;
   const int i=blockIdx.x*blockDim.x+threadIdx.x;
   if(i>=R*W)return;
   const int row=i/W, col=i%W;
@@ -144,7 +146,7 @@ __global__ void gather(const float* input,int in_rows,int in_cols,int stride,std
   const int row=i/cols*stride+(i%cols)/in_cols-1;
   x[i]=row>=0&&row<in_rows?bf16(input[row*in_cols+i%in_cols]):0;
 }
-__global__ void conv_epilogue(float* x,const float* bias,const float* pos,int n) {
+template<int W> __global__ void conv_epilogue(float* x,const float* bias,const float* pos,int n) {
   const int i=blockIdx.x*blockDim.x+threadIdx.x;
   if(i>=n)return;
   const float u=x[i]+bias[i%W];
@@ -155,7 +157,7 @@ void upload(Device<std::uint16_t>& dst,std::span<const float> weights) {
   gufo::npu::host::FloatToBf16(weights.data(),buf.data(),weights.size());
   dst.load(buf.data(),buf.size());
 }
-struct Conv {
+template<int W> struct Conv {
   Device<std::uint16_t> matrix;
   Device<float> bias{W};
   Conv(Weights& w,const std::string& prefix,int c):matrix(3*c*W) {
@@ -170,14 +172,15 @@ struct Conv {
     bias.load(w.Read(prefix+".bias",{W}).data(),W);
   }
 };
-struct NormWeights {
+template<int W> struct NormWeights {
   Device<float> w{W},b{W};
   NormWeights(Weights& src,const std::string& prefix) {
     w.load(src.Read(prefix+".weight",{W}).data(),W);b.load(src.Read(prefix+".bias",{W}).data(),W);
   }
 };
-struct EncoderLayer {
-  NormWeights ln1,ln2;
+template<int W> struct EncoderLayer {
+  static constexpr int F=4*W;
+  NormWeights<W> ln1,ln2;
   Device<std::uint16_t> qw{3*W*W},ow{W*W},uw{F*W},dw{W*F};
   Device<float> qb{3*W},ob{W},ub{F},db{W};
   EncoderLayer(Weights& w,const std::string& p):ln1(w,p+"self_attn_layer_norm"),ln2(w,p+"final_layer_norm") {
@@ -199,15 +202,16 @@ struct EncoderLayer {
   }
 };
 
-class ResidentEncoder {
+template<int W> class ResidentEncoderFor {
+  static constexpr int F=4*W;
  public:
-  explicit ResidentEncoder(Weights& source, int mel_bins)
+  explicit ResidentEncoderFor(Weights& source, int mel_bins, int layer_count = 32)
       : mel_bins_(mel_bins), conv1_(source, "model.encoder.conv1", mel_bins),
         conv2_(source, "model.encoder.conv2", W),
-        final_(source, "model.encoder.layer_norm"), audio_(frames*mel_bins) {
+        final_(source, "model.encoder.layer_norm"), layers_(layer_count), audio_(frames*mel_bins) {
     positions_.load(source.Read("model.encoder.embed_positions.weight", {R, W}).data(), R*W);
     for (std::size_t i = 0; i < layers_.size(); ++i)
-      layers_[i] = std::make_unique<EncoderLayer>(source, "model.encoder.layers." + std::to_string(i) + ".");
+      layers_[i] = std::make_unique<EncoderLayer<W>>(source, "model.encoder.layers." + std::to_string(i) + ".");
   }
 
   void Encode(std::span<const float> window, Bf16Gemm& gemm, hipStream_t stream) {
@@ -216,29 +220,29 @@ class ResidentEncoder {
     check(hipMemcpyAsync(audio_.ptr, window.data(), window.size_bytes(), hipMemcpyHostToDevice, stream));
     gather<<<grid(frames*3*mel_bins_),256,0,stream>>>(audio_.ptr,frames,mel_bins_,1,columns_.ptr);
     gemm.Run(conv1_.matrix.ptr,columns_.ptr,conv_.ptr,frames,W,mel_bins_*3,stream);
-    conv_epilogue<<<grid(frames*W),256,0,stream>>>(conv_.ptr,conv1_.bias.ptr,nullptr,frames*W);
+    conv_epilogue<W><<<grid(frames*W),256,0,stream>>>(conv_.ptr,conv1_.bias.ptr,nullptr,frames*W);
     gather<<<grid(R*3*W),256,0,stream>>>(conv_.ptr,frames,W,2,columns_.ptr);
     auto* x = x_.ptr;
     auto* y = y_.ptr;
     gemm.Run(conv2_.matrix.ptr,columns_.ptr,x,R,W,W*3,stream);
-    conv_epilogue<<<grid(R*W),256,0,stream>>>(x,conv2_.bias.ptr,positions_.ptr,R*W);
+    conv_epilogue<W><<<grid(R*W),256,0,stream>>>(x,conv2_.bias.ptr,positions_.ptr,R*W);
     for (const auto& entry : layers_) {
       const auto& l = *entry;
-      norm_rows<<<R,32,0,stream>>>(x,l.ln1.w.ptr,l.ln1.b.ptr,input_.ptr);
+      norm_rows<W><<<R,32,0,stream>>>(x,l.ln1.w.ptr,l.ln1.b.ptr,input_.ptr);
       gemm.Run(l.qw.ptr,input_.ptr,qkv_.ptr,R,3*W,W,stream);
-      pack_qkv<<<grid(R*W),256,0,stream>>>(qkv_.ptr,l.qb.ptr,q_.ptr,k_.ptr,v_.ptr);
-      flash64<<<dim3((R+Q-1)/Q,HEADS),THREADS,0,stream>>>(q_.ptr,k_.ptr,v_.ptr,attn_.ptr,R);
+      pack_qkv<W><<<grid(R*W),256,0,stream>>>(qkv_.ptr,l.qb.ptr,q_.ptr,k_.ptr,v_.ptr);
+      flash64<W><<<dim3((R+Q-1)/Q,W/D),THREADS,0,stream>>>(q_.ptr,k_.ptr,v_.ptr,attn_.ptr,R);
       as_bf16<<<grid(R*W),256,0,stream>>>(attn_.ptr,input_.ptr,R*W);
       gemm.Run(l.ow.ptr,input_.ptr,projected_.ptr,R,W,W,stream);
-      residual<<<grid(R*W),256,0,stream>>>(x,projected_.ptr,l.ob.ptr,state_.ptr);
-      norm_rows<<<R,32,0,stream>>>(state_.ptr,l.ln2.w.ptr,l.ln2.b.ptr,input_.ptr);
+      residual<W><<<grid(R*W),256,0,stream>>>(x,projected_.ptr,l.ob.ptr,state_.ptr);
+      norm_rows<W><<<R,32,0,stream>>>(state_.ptr,l.ln2.w.ptr,l.ln2.b.ptr,input_.ptr);
       gemm.Run(l.uw.ptr,input_.ptr,projected_.ptr,R,F,W,stream);
-      gelu_bf16<<<grid(R*F),256,0,stream>>>(projected_.ptr,l.ub.ptr,hidden_.ptr);
+      gelu_bf16<W><<<grid(R*F),256,0,stream>>>(projected_.ptr,l.ub.ptr,hidden_.ptr);
       gemm.Run(l.dw.ptr,hidden_.ptr,projected_.ptr,R,W,F,stream);
-      residual<<<grid(R*W),256,0,stream>>>(state_.ptr,projected_.ptr,l.db.ptr,y);
+      residual<W><<<grid(R*W),256,0,stream>>>(state_.ptr,projected_.ptr,l.db.ptr,y);
       std::swap(x,y);
     }
-    norm_rows<<<R,32,0,stream>>>(x,final_.w.ptr,final_.b.ptr,output_.ptr);
+    norm_rows<W><<<R,32,0,stream>>>(x,final_.w.ptr,final_.b.ptr,output_.ptr);
     check(hipGetLastError());
   }
 
@@ -246,11 +250,12 @@ class ResidentEncoder {
 
  private:
   int mel_bins_;
-  Conv conv1_, conv2_;
-  NormWeights final_;
-  std::array<std::unique_ptr<EncoderLayer>, 32> layers_;
+  Conv<W> conv1_, conv2_;
+  NormWeights<W> final_;
+  std::vector<std::unique_ptr<EncoderLayer<W>>> layers_;
   Device<float> audio_,conv_{frames*W},positions_{R*W},x_{R*W},y_{R*W},output_{R*W},
                 state_{R*W},projected_{R*F},qkv_{R*3*W},attn_{R*W};
   Device<std::uint16_t> columns_{R*3*W},input_{R*W},hidden_{R*F},q_{R*W},k_{R*W},v_{R*W};
 };
+using ResidentEncoder = ResidentEncoderFor<W>;
 }  // namespace whisper_turbo::hip_decode

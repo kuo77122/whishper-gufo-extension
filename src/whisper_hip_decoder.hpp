@@ -11,6 +11,7 @@
 
 namespace whisper_turbo {
 class Weights;
+enum class DraftModel;
 
 class HipDecoder {
  public:
@@ -20,8 +21,8 @@ class HipDecoder {
   void Prepare(std::span<const float> encoder);
   void Encode(std::span<const float> window);
   void PrepareResident();
-  void EnableSpeculation(const std::filesystem::path& draft_file, std::size_t block);
-  void PrepareDraft();
+  void EnableSpeculation(DraftModel model, const std::filesystem::path& draft_file, std::size_t block);
+  void PrepareDraft(std::span<const float> window);
   std::span<const float> DraftStep(std::uint32_t token);
   std::span<const float> Verify(std::span<const std::uint32_t> tokens);
   void Rewind(std::size_t position);

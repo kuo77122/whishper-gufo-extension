@@ -13,10 +13,10 @@ def main(directory):
     vocab = {symbol: byte for byte, symbol in enumerate(symbols)}
     vocab['hi'] = 256
     controls = {'<|endoftext|>': 50257, '<|startoftranscript|>': 50258,
-                '<|en|>': 50259, '<|ja|>': 50266, '<|transcribe|>': 50360,
+                '<|en|>': 50259, '<|zh|>': 50260, '<|ja|>': 50266, '<|transcribe|>': 50360,
                 '<|startofprev|>': 50362, '<|notimestamps|>': 50364, '<|0.00|>': 50365}
     config = {'max_length': 448, 'eos_token_id': 50257, 'no_timestamps_token_id': 50364,
-              'lang_to_id': {'<|en|>': 50259, '<|ja|>': 50266},
+              'lang_to_id': {'<|en|>': 50259, '<|zh|>': 50260, '<|ja|>': 50266},
               'suppress_tokens': [], 'begin_suppress_tokens': [ord('!')]}
     for file, data in [('vocab', vocab), ('added_tokens', controls), ('generation_config', config),
                        ('bad_config', {**config, 'lang_to_id': {'<|en|>': 50266}})]:

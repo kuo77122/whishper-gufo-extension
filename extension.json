@@ -76,7 +76,7 @@
     "type": "path",
     "commands": ["serve asr", "transcribe"],
     "providers": ["whisper-large-v2"],
-    "help": "Directory containing distil-large-v2; enables speculative decoding for English on HIP"
+    "help": "HIP speculative decoding: distil-large-v2 for English, or multilingual whisper-base for Mandarin/Japanese text-only clips"
   }, {
     "name": "--whisper-speculative-tokens",
     "type": "integer",

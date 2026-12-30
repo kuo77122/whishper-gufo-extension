@@ -15,6 +15,7 @@
 namespace {
 using whisper_turbo::ComputeLogMel;
 using whisper_turbo::DecodePolicy;
+using whisper_turbo::DraftModel;
 using whisper_turbo::Tokenizer;
 
 void Require(bool good, std::string_view message) {
@@ -148,14 +149,15 @@ void Speculative(const DecodePolicy& policy, std::uint32_t vocab) {
   const auto compare = [&](std::vector<std::uint32_t> sequence, std::size_t timed_frames,
                            std::vector<std::pair<std::size_t, std::uint32_t>> mistakes,
                            std::size_t block, std::size_t limit, std::string_view language,
-                           bool expect_rewind) {
+                           bool expect_rewind, DraftModel draft = DraftModel::kDistilLargeV2,
+                           bool expect_speculation = true) {
     const auto prefix = timed_frames ? std::size_t(5) : std::size_t(6);
     SpecScript baseline{.vocab = vocab, .prefix = prefix, .sequence = sequence};
     const auto expected = policy.Run([&](auto token) { return baseline.Target(token); },
                                      language, "hi", limit, timed_frames);
     SpecScript model{.vocab = vocab, .prefix = prefix, .sequence = sequence, .mistakes = mistakes};
     const DecodePolicy::Speculation spec{
-        block, [&] { model.prepared = true; },
+        draft, block, [&] { model.prepared = true; },
         [&](auto token) { return model.Draft(token); },
         [&](auto tokens) { return model.Verify(tokens); },
         [&](auto position) { model.Rewind(position); }};
@@ -171,19 +173,29 @@ void Speculative(const DecodePolicy& policy, std::uint32_t vocab) {
                   actual.segments[i].end_frame == expected.segments[i].end_frame &&
                   actual.segments[i].text == expected.segments[i].text,
               "speculation changed timed segments");
-    if (language == "en") {
+    if (expect_speculation) {
       Require(model.prepared && actual.speculative_batches > 0, "speculation did not run");
       Require(!expect_rewind || !model.rewinds.empty(), "draft rejection did not rewind");
     } else {
       Require(!model.prepared && actual.speculative_batches == 0 && model.rewinds.empty(),
-              "non-English decode used speculation");
+              "ineligible decode prepared or used the draft");
     }
   };
   compare({kHi, kHi, kHi, kHi, kHi, kEnd}, 0, {{1, 'x'}, {3, kEnd}}, 4, 12, "en", true);
   compare({kHi, kHi, kHi, kHi, kHi, kEnd}, 0, {}, 2, 5, "en", false);
   compare({first_time + 3, kHi, first_time + 6, first_time + 6, kHi, kEnd},
           120, {{2, kHi}}, 4, 12, "en", true);
-  compare({kHi, kHi, kEnd}, 0, {{1, 'x'}}, 4, 8, "ja", false);
+  compare({kHi, kHi, kEnd}, 0, {{1, 'x'}}, 4, 8, "ja", false, DraftModel::kDistilLargeV2, false);
+
+  if (vocab != kVocab) {
+    const std::vector<std::uint32_t> plain{kHi, kHi, kHi, kHi, kEnd};
+    compare(plain, 0, {{1, 'x'}}, 4, 8, "", true, DraftModel::kBase);  // Detects Japanese.
+    compare(plain, 0, {{1, 'x'}}, 2, 8, "zh", true, DraftModel::kBase);
+    compare(plain, 0, {}, 4, 8, "en", false, DraftModel::kBase, false);
+    compare(plain, 0, {}, 4, 1, "zh", false, DraftModel::kBase, false);
+    compare({first_time + 3, kHi, first_time + 6, kEnd}, 120, {}, 4, 8, "ja",
+            false, DraftModel::kBase, false);
+  }
 }
 
 void Decode(const DecodePolicy& policy, std::uint32_t vocab) {
