@@ -144,3 +144,18 @@ The instrumented runs also measured the draft and verifier separately with times
 Both widths preserved the greedy transcripts, segment timestamps, and token counts on the tested clips. The probes changed ×4 decoder latency by less than 0.3% compared with the uninstrumented build. Width 4 was faster than width 2 on both timestamped samples, but the gain depended on how often the draft matched the target. Replaying known-correct tokens without running the draft is an upper-bound experiment, not a measurement of speculative decoding.
 
 To compare configurations on another clip, use the [speculative decoding command in the README](../README.md#optional-speculative-decoding) with `--warmup 2 --repeat 5`. Keep `--whisper-timestamps` and the input fixed; omit both speculative options for the greedy baseline.
+
+## Experiment: large-v3-turbo with a multilingual draft on HIP
+
+Keep Turbo on greedy decoding for these clips. Every tested draft configuration increased latency, even though all 16 comparisons preserved the exact greedy token sequence. This was an isolated prototype, not a supported Turbo option.
+
+Gufo v0.45.0 ran the [pinned Turbo target](https://huggingface.co/openai/whisper-large-v3-turbo/tree/41f01f3fe87f28c78e2fbf8b568835947dd65ed9) with the [two-layer multilingual large-v3 draft](https://huggingface.co/wilsonzheng0327/Whisper-large-v3-distil-draft/tree/257104348ea24677cf6338967592a9d6078b383b) on Radeon 8060S. The inputs are four [FLEURS](https://huggingface.co/datasets/google/fleurs) test clips. The figures are CLI medians in ms from five runs after two warmups, with timestamps off and model loading excluded. Shared mode feeds the Turbo encoder output to the draft decoder; independent mode runs the draft's original encoder as well.
+
+| FLEURS clip | Audio | Turbo greedy | Shared ×2 | Shared ×4 | Independent ×2 | Independent ×4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Japanese 1743 | 22.62 s | 333.7 | 407.8 | 491.1 | 525.9 | 498.2 |
+| Japanese 1754 | 10.74 s | 219.5 | 244.8 | 270.3 | 391.7 | 382.1 |
+| Mandarin 1779 | 15.16 s | 216.9 | 247.9 | 278.7 | 384.9 | 381.3 |
+| Mandarin 1843 | 8.64 s | 231.4 | 268.8 | 320.4 | 401.4 | 389.4 |
+
+Shared ×2 was the fastest draft configuration, but still took 12–22% longer than greedy. At ×4, the shared encoder yielded 101 accepted guesses out of 378; the independent encoder improved that to 166 out of 184, but its added cost outweighed the extra matches. The Japanese smoke checks also confirmed automatic language detection and exact greedy fallback with timestamps enabled.
