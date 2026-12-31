@@ -2,14 +2,18 @@
 # public Gufo NPU surface instead, which is also used by the cascade path.
 if(NOT "whisper_turbo" IN_LIST GUFO_EXTENSION_MODULES)
   if(NOT TARGET XRT::xrt_coreutil)
-    find_path(_whisper_xrt_headers xrt/xrt_bo.h HINTS "$ENV{XILINX_XRT}/include" /opt/xilinx/xrt/include REQUIRED)
-    find_library(_whisper_xrt_core xrt_coreutil HINTS "$ENV{XILINX_XRT}/lib" /opt/xilinx/xrt/lib REQUIRED)
-    add_library(XRT::xrt_coreutil UNKNOWN IMPORTED)
-    set_target_properties(XRT::xrt_coreutil PROPERTIES
-      IMPORTED_LOCATION "${_whisper_xrt_core}"
-      INTERFACE_INCLUDE_DIRECTORIES "${_whisper_xrt_headers}")
+    find_path(_whisper_xrt_headers xrt/xrt_bo.h HINTS "$ENV{XILINX_XRT}/include" /opt/xilinx/xrt/include)
+    find_library(_whisper_xrt_core xrt_coreutil HINTS "$ENV{XILINX_XRT}/lib" /opt/xilinx/xrt/lib)
+    if(_whisper_xrt_headers AND _whisper_xrt_core)
+      add_library(XRT::xrt_coreutil UNKNOWN IMPORTED)
+      set_target_properties(XRT::xrt_coreutil PROPERTIES
+        IMPORTED_LOCATION "${_whisper_xrt_core}"
+        INTERFACE_INCLUDE_DIRECTORIES "${_whisper_xrt_headers}")
+    endif()
   endif()
-  set(_whisper_legacy_xrt XRT::xrt_coreutil)
+  if(TARGET XRT::xrt_coreutil)
+    set(_whisper_legacy_xrt XRT::xrt_coreutil)
+  endif()
 endif()
 
 set(_whisper_hip_source)

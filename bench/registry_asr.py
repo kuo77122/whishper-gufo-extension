@@ -22,6 +22,7 @@ import time
 import wave
 
 from xdna2_baseline import HIP_DECODER, HIP_ENCODER, NPU_DECODER, NPU_ENCODER
+from cold_cache import evict, model_files
 
 MODEL = "whisper-large-v3-turbo"
 HOST = "strix-halo-linux"
@@ -217,49 +218,127 @@ def smoke(args, mode, audio):
     return reference
 
 
+IDLE_SPREAD_BYTES = 1024 * 1024
+MEMORY_SAMPLE_S = 0.025
+IDLE_SAMPLES = 5
+IDLE_TIMEOUT_S = 3
+
+
+def sample_idle(used, observations):
+    # Take the first stable window. The preceding server can leave memory
+    # counters in motion briefly after process exit.
+    deadline = time.monotonic() + IDLE_TIMEOUT_S
+    while time.monotonic() < deadline:
+        observations.append(used())
+        window = observations[-IDLE_SAMPLES:]
+        if len(window) == IDLE_SAMPLES and max(window) - min(window) <= IDLE_SPREAD_BYTES:
+            return window
+        time.sleep(MEMORY_SAMPLE_S)
+    raise ValueError(f"device memory did not settle before launch; idle samples: {observations}")
+
+
+def memory_summary(idle_samples, work_samples):
+    if (len(idle_samples) < 2 or not work_samples or
+            any(not isinstance(x, int) or isinstance(x, bool) or x < 0
+                for x in [*idle_samples, *work_samples])):
+        raise ValueError("device memory requires nonnegative integer idle and workload samples")
+    if max(idle_samples) - min(idle_samples) > IDLE_SPREAD_BYTES:
+        raise ValueError("device idle memory is unstable by more than 1 MiB")
+    idle = statistics.median_low(idle_samples)
+    peak = max(work_samples)
+    if peak <= idle:
+        raise ValueError("device workload peak must exceed the idle baseline")
+    return idle, peak, peak - idle
+
+
+def cold_start(command, port, log, prepare, upload, mode, reference):
+    cache = prepare()
+    start = time.monotonic()
+    with server(command, port, log):
+        elapsed = time.monotonic() - start
+        actual, _, _ = check(request(port, upload), mode, reference)
+    return elapsed, actual, cache
+
+
 def measure(args, mode, audio):
     command = server_command(args, mode)
     upload = multipart(audio)
-    load, result = [], None
-    used = device_memory() if mode == "gpu" else None
-    device_idle = used() if used else None
+    files = model_files(args.model)
+    load, cache_evidence, reference = [], [], None
     for iteration in range(3):
-        log = args.out / f"{mode}-{iteration}.log"
-        start = time.monotonic()
-        with server(command, args.port, log) as process:
-            load.append(time.monotonic() - start)
-            if iteration != 2:
-                continue
-            reference, _, _ = check(request(args.port, upload), mode)
-            if "stone" not in reference[0].lower():
-                raise ValueError("the Gufo English fixture transcript lost its reference phrase")
-            single = [check(request(args.port, upload), mode, reference)[1:] for _ in range(5)]
-            device_peak = None
-            if used:
-                peak = [used()]
-                stop = threading.Event()
-                def sample():
-                    while not stop.wait(0.025):
-                        peak.append(used())
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    sampling = pool.submit(sample)
-                    try:
-                        for _ in range(3):
-                            check(request(args.port, upload), mode, reference)
-                    finally:
-                        stop.set()
-                    sampling.result()
-                device_peak = max(peak)
-            resident_peak = peak_resident(process.pid)
-            concurrent = {count: [burst(args.port, upload, count, mode, reference) for _ in range(3)]
-                          for count in (1, 2, 4, 8)}
-            invalid, cancelled = exercise_requests(args.port, upload, audio, mode, reference, log)
-            result = {"command": command, "load_s": load, "single": single, "concurrent": concurrent,
-                      "peak_resident_bytes": resident_peak, "peak_device_memory_bytes": device_peak,
-                      "idle_device_memory_bytes": device_idle,
-                      "text": reference[0], "segments": reference[1], "invalid_status": invalid,
-                      "cancellation_log": cancelled}
-    return result
+        elapsed, reference, cache = cold_start(
+            command, args.port, args.out / f"{mode}-cold-{iteration}.log",
+            lambda: evict(files), upload, mode, reference)
+        load.append(elapsed)
+        cache_evidence.append(cache)
+        (args.out / f"{mode}-cold-{iteration}.json").write_text(
+            json.dumps({"ready_s": elapsed, "files": cache}, indent=2) + "\n")
+    if "stone" not in reference[0].lower():
+        raise ValueError("the Gufo English fixture transcript lost its reference phrase")
+
+    with server(command, args.port, args.out / f"{mode}-single.log"):
+        check(request(args.port, upload), mode, reference)
+        single = [check(request(args.port, upload), mode, reference)[1:] for _ in range(5)]
+
+    used = device_memory() if mode == "gpu" else None
+    idle_observations, work_samples, sample_times = [], [], []
+    stop = threading.Event()
+
+    def record():
+        work_samples.append(used())
+        sample_times.append(time.monotonic() - origin)
+
+    def sample():
+        while not stop.wait(MEMORY_SAMPLE_S):
+            record()
+
+    try:
+        idle_samples = sample_idle(used, idle_observations) if used else []
+    except ValueError:
+        (args.out / f"{mode}-idle-failed.json").write_text(json.dumps(idle_observations) + "\n")
+        raise
+    origin = time.monotonic()
+    if used:
+        work_samples.append(idle_samples[-1])
+        sample_times.append(0.0)
+    log = args.out / f"{mode}-memory.log"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sampling = pool.submit(sample) if used else None
+        try:
+            with server(command, args.port, log) as process:
+                try:
+                    check(request(args.port, upload), mode, reference)
+                    request_times = [check(request(args.port, upload), mode, reference)[1] for _ in range(3)]
+                    resident_peak = peak_resident(process.pid)
+                finally:
+                    stop.set()
+                    if sampling:
+                        sampling.result()
+                if used:
+                    record()
+        finally:
+            stop.set()  # Also release the sampler if launch or readiness fails.
+    device_idle = device_peak = device_increment = None
+    if used:
+        device_idle, device_peak, device_increment = memory_summary(idle_samples, work_samples)
+    with server(command, args.port, args.out / f"{mode}-exercise.log"):
+        invalid, cancelled = exercise_requests(
+            args.port, upload, audio, mode, reference, args.out / f"{mode}-exercise.log")
+    concurrent = {}
+    for count in (1, 2, 4, 8):
+        with server(command, args.port, args.out / f"{mode}-concurrency-{count}.log"):
+            check(request(args.port, upload), mode, reference)
+            burst(args.port, upload, count, mode, reference)
+            concurrent[count] = [burst(args.port, upload, count, mode, reference) for _ in range(3)]
+    return {"command": command, "load_s": load, "cold_cache": cache_evidence,
+            "single": single, "concurrent": concurrent, "peak_resident_bytes": resident_peak,
+            "peak_device_memory_bytes": device_increment, "idle_device_memory_bytes": device_idle,
+            "memory_workload": {"audio_s": 10, "warmups": 1, "request_wall_s": request_times},
+            "device_memory": {"idle_observations_bytes": idle_observations, "idle_samples_bytes": idle_samples,
+                              "work_samples_bytes": work_samples, "sample_time_s": sample_times,
+                              "raw_peak_bytes": device_peak, "sample_interval_s": MEMORY_SAMPLE_S if used else None},
+            "text": reference[0], "segments": reference[1], "invalid_status": invalid,
+            "cancellation_log": cancelled}
 
 
 def result(run, params, **metrics):
@@ -284,12 +363,16 @@ def registry(args, raw, audio):
                       (["--whisper-hip"] if mode == "gpu" else ["--whisper-cpu-decoder", "--whisper-encoder-attention", "cascade"]),
                       "extension": {"name": "whisper_turbo", "version": "0.1.0", "revision": args.extension_revision},
                       "notes": [f"Installed SDK module. 10 s Gufo clear English fixture; SHA-256 {hashlib.sha256(audio).hexdigest()}.",
-                                "Five warm single requests, three serialized or concurrent bursts per level. Three starts with the OS page cache retained.",
-                                "Peak host RSS high-water mark and, for HIP, peak device-global used bytes sampled every 25 ms over three warm requests."]}
+                                "Five warm single requests; each concurrency level uses a fresh server, one discarded warm-up burst, then three measured bursts.",
+                                "Three starts after targeted Linux model-file page-cache eviction, verified with mincore; load ends at HTTP readiness and is validated by a subsequent reference transcription.",
+                                "Peak host RSS is the server high-water mark. The memory server runs startup, one warmup and three sequential 10 s fixture requests.",
+                                "HIP device memory is peak device-global usage minus the stable prelaunch idle baseline, sampled every 25 ms including startup; it includes changes from other GPU processes and can miss shorter peaks. NPU device memory is unsupported."]}
         if mode == "gpu":
             runs[mode]["notes"].append(
-                f"Idle device-global used bytes before starting Gufo: {measured['idle_device_memory_bytes']}. "
-                "The peak includes other processes and is not the module's own footprint.")
+                f"HIP idle device-global baseline: {measured['idle_device_memory_bytes']} bytes; "
+                f"observed device-global peak: {measured['device_memory']['raw_peak_bytes']} bytes. "
+                "The baseline is the median of the first five consecutive 25 ms samples "
+                "spanning no more than 1 MiB. Fine sampling captures peaks during short ASR requests.")
         median = statistics.median(seconds for seconds, _ in measured["single"])
         timings = [dict((key, float(value) / 1000) for key, value in re.findall(r"(\w+);dur=([\d.]+)", header))
                    for _, header in measured["single"]]
@@ -319,7 +402,7 @@ def registry(args, raw, audio):
                              singles, concurrency=1),
                        suite("multi-request", "Concurrent requests", ["concurrency", "device"],
                              ["request_median_s", "request_realtime_speed_x", "realtime_speed_x"], bursts, audio_s=10),
-                       suite("loading", "Model loading with page cache retained", ["model_variant", "device"],
+                       suite("loading", "Cold model loading to HTTP readiness", ["model_variant", "device"],
                              ["load_ready_s"], loads),
                        suite("memory", "Peak memory", ["workload", "device"],
                              ["peak_resident_bytes", "peak_device_memory_bytes"], memory)]}

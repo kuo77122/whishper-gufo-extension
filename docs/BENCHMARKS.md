@@ -2,6 +2,8 @@
 
 ## Accuracy: FLEURS
 
+These are historical results from the pre-review evaluation. The release candidate did not change the production inference algorithms, model weights, or decoding settings; this remediation did not rerun FLEURS.
+
 Evaluate the complete test split for each listed locale, using the first recording per sentence ID as in the Cohere Transcribe Gufo extension. The [pinned FLEURS revision](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd) supplies both the audio and the human reference text. All three backends receive the known language and return `verbose_json` with timestamps, using full 1,500-position encoder windows. The evaluator checks encoder and decoder provenance on each Gufo request and checks the reported language on each whisper.cpp request.
 
 Scores pool edit counts and reference units across a locale. The scorer lowercases NFC text and ignores punctuation, whitespace for CER, and parenthesized asides. These are monolingual read-speech tests, not a code-switching or timestamp accuracy benchmark. The whisper.cpp accuracy reference is Vulkan Q8_0. FastFlowLM was not evaluated on these splits.
@@ -77,25 +79,51 @@ The 83 locales with a shared Whisper language token run with the language specif
 
 ## Installed module: registry benchmarks
 
-[benchmarks.json](benchmarks.json) records the four Gufo ASR suites measured with the SDK-installed module on Strix Halo. The input is Gufo v0.45.0's `tests/functional/fixtures/audio/clear-english-voice.wav` (10 seconds). Request totals include upload and audio decoding. Each single-request cell is a median of five warm requests. Each concurrency level uses three bursts; the table reports median client time per request. The model-loading measure is the median of three process starts with the OS page cache retained.
+[benchmarks.json](benchmarks.json) records the SDK-installed module measured at extension revision `f2da6662dd5ec64b6003fd681ab0abb3c6af75b5` with Gufo v0.45.0 (`3b440f2445c2901626220821dc0f0ebb7b6a52c1`). The input was Gufo's `clear-english-voice.wav` (10 seconds). Both backends used model-native timestamps and the full 1,500-position encoder. Request totals include upload and audio decoding. The single-request median uses five warm requests; every concurrency point starts a fresh server and uses one discarded warmup burst followed by three measured bursts.
 
 | Measurement | NPU + CPU | HIP |
 | --- | ---: | ---: |
-| Single request, P50 | 592.8 ms | 202.0 ms |
-| 1 request per burst, P50 | 593.2 ms | 202.7 ms |
-| 2 concurrent requests, P50 | 891.2 ms | 302.6 ms |
-| 4 concurrent requests, P50 | 1,483.7 ms | 503.3 ms |
-| 8 concurrent requests, P50 | 2,669.8 ms | 908.5 ms |
-| Model loading to `/ready`, P50 | 1.96 s | 2.10 s |
-| Peak server RSS | 2,004.4 MiB | 511.5 MiB |
+| Warm single request, P50 | 600.4 ms | 204.9 ms |
+| Cold model loading to `/ready`, P50 | 2.308 s | 2.764 s |
+| Peak server RSS | 2,050.5 MiB | 566.2 MiB |
+| Incremental device peak | N/A | 2.242 GiB |
 
-Each backend serializes model execution; more concurrent requests increase queueing time without increasing aggregate throughput. Peak server RSS is not total accelerator memory. The HIP suite also reports total device-global bytes in use, with its idle baseline recorded separately; that peak includes other processes. No comparable NPU device-memory counter was available. Time to first streamed text was not measured.
+| Requests per burst | NPU + CPU P50 / aggregate × realtime | HIP P50 / aggregate × realtime |
+| ---: | ---: | ---: |
+| 1 | 597.0 ms / 16.74× | 205.0 ms / 48.69× |
+| 2 | 896.6 ms / 16.72× | 307.3 ms / 48.83× |
+| 4 | 1,499.0 ms / 16.69× | 512.9 ms / 48.77× |
+| 8 | 2,700.6 ms / 16.67× | 922.7 ms / 48.77× |
 
-Use `python3 bench/registry_asr.py --help` for the reproduction options. Point `--gufo` at the binary (or launcher) that loads the module, and `--gufo-revision` and `--extension-revision` at the revisions actually measured. The runner stores transcripts, timings, and server logs locally beside `benchmarks.json`; only the benchmark report is published.
+Concurrency P50 is the median client time per request. Model execution is serialized, so additional requests mostly add queueing time. The benchmark ran in Performance mode with no other resident inference model; temperature was logged across the run rather than holding each point at a fixed idle temperature. Time to first streamed text was not measured.
+
+**Cold loading.** Before each of three launches per backend, the runner checked that no process in the benchmark environment held the six locked model files, then used `POSIX_FADV_DONTNEED` and required `mincore` to report zero resident pages for each file. Timing starts after eviction and stops at the first HTTP `/ready` success. A verified transcription after readiness confirms the server was usable; it isn't timed. The earlier 1.96 s (NPU + CPU) and 2.10 s (HIP) observations retained the OS page cache, so they are not comparable cold-load results. Runtime libraries, module files and accelerator designs were not evicted.
+
+**Memory.** On HIP, `hipMemGetInfo` reported 5,373,067,264 bytes used before launch and a peak of 7,780,904,960 bytes, for a difference of 2,407,837,696 bytes. The baseline is the median of the first five consecutive samples spanning at most 1 MiB. The runner samples every 25 ms from launch through one warmup and three sequential fixture requests to capture short-lived peaks. This is incremental *device-global* memory under the test conditions, not isolated process allocation. Do not add it to server RSS on unified memory. No comparable NPU device-memory counter was available.
+
+Use `python3 bench/registry_asr.py --help` for reproduction options. Pass a directory of the six locked model files you own, with no other processes using them and process mappings visible in the benchmark environment. The runner aborts rather than reporting a warm load if cache eviction can't be verified. Point `--gufo` at the installed-module launcher and pass the exact Gufo and measured extension revisions. Transcripts, memory samples, cache evidence, and server logs stay local; only `benchmarks.json` is published.
+
+### NPU + CPU: system memory diagnostics
+
+This separate test estimates how much system memory headroom transcription uses. It does not fill the registry's NPU device-memory field, which remains unsupported because the NPU counters are not comparable to HIP's device-global counter.
+
+On the same Strix Halo host and measured SDK module revision, we primed the model-file page cache, then launched five fresh NPU + CPU servers in sequence. Each server processed five sequential requests using the same 10-second fixture. No other inference model was resident during the test. We sampled host and server counters every 50 ms from two seconds before launch until two seconds after shutdown.
+
+| Metric | Median of five per-run peaks | Range |
+| --- | ---: | ---: |
+| System `MemAvailable` drop during transcription | 1.72 GiB | 1.42–1.85 GiB |
+| XDNA2 DRM client buffer allocations | 1.45 GiB | Same in all runs |
+| Gufo process RSS high-water mark | 2.003 GiB | 2.002–2.004 GiB |
+
+- **System headroom:** For each run, subtract the lowest `/proc/meminfo` `MemAvailable` seen during the five requests from the median of the two-second prelaunch baseline. This is an estimate of the whole system's change in available RAM, not an isolated process measurement.
+- **XDNA2 buffers:** At each sample, sum `drm-total-memory` from the server's `amdxdna` entries in `/proc/<pid>/fdinfo/`, counting each `drm-client-id` once per device. The peak was 1,552,031,744 bytes across two clients in every run; the driver reported no shared buffers at the peak.
+- **Server RSS:** Use `VmHWM` from `/proc/<pid>/status`, the high-water mark over the server's lifetime.
+
+DRM buffer allocations stayed constant while system headroom varied. These counters can overlap on unified memory; do not add them. The test does not establish cold-cache memory requirements or headroom with an LLM running concurrently.
 
 ## Speed: warm HTTP transcription
 
-The host is an AMD Ryzen AI MAX+ 395 with Radeon 8060S (`gfx1151`), on Linux `7.3.11-300.fc45.x86_64`, in the platform's performance mode. Requests were sent one at a time over loopback, in separate server runs. Timing starts at the client and includes upload, inference and response download, but excludes model loading. All paths use Whisper large-v3-turbo, English and timestamped `verbose_json`; weight formats and decoding implementations differ. The ratios compare complete application paths, not isolated devices or matched-precision kernels.
+These are historical comparisons, separate from the installed-module registry refresh. The host is an AMD Ryzen AI MAX+ 395 with Radeon 8060S (`gfx1151`), on Linux `7.3.11-300.fc45.x86_64`, in the platform's performance mode. Requests were sent one at a time over loopback, in separate server runs. Timing starts at the client and includes upload, inference and response download, but excludes model loading. All paths use Whisper large-v3-turbo, English and timestamped `verbose_json`; weight formats and decoding implementations differ. The ratios compare complete application paths, not isolated devices or matched-precision kernels.
 
 - **Gufo v0.45.0:** Original OpenAI checkpoint from [models.lock.json](../models.lock.json), native timestamps, full encoder windows. NPU + CPU uses BFP GEMMs and a VNNI decoder; HIP uses BF16 GEMMs and its W8A32 decode path.
 - **whisper.cpp v1.8.4:** Lemonade's Linux Vulkan build, RADV on Radeon 8060S, eight host threads, temperature 0 with retries disabled. The server logged `Vulkan0`. The primary reference is [Turbo Q8_0](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q8_0.bin) (`sha256:317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1`). The earlier Q5_0 run (`sha256:394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2`) provides secondary context. Q8_0 is closer to Gufo's W8A32 decoder in weight width, but it is not a precision-matched test: Gufo HIP still uses BF16 GEMMs, and the NPU + CPU path uses BFP GEMMs and VNNI decoding.
