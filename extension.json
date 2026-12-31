@@ -29,6 +29,13 @@
     "model_ids": ["whisper-large-v3"],
     "target": "gufo_whisper_turbo",
     "entry": "whisper_large_v3_provider_register"
+  }, {
+    "id": "breeze-asr-26",
+    "capability": "speech_recognition",
+    "keys": ["safetensors:breeze_asr_26"],
+    "model_ids": ["breeze-asr-26"],
+    "target": "gufo_whisper_turbo",
+    "entry": "breeze_asr_26_provider_register"
   }],
   "options": [{
     "name": "--whisper-npu-designs",
@@ -64,8 +71,8 @@
     "name": "--whisper-hip",
     "type": "boolean",
     "commands": ["serve asr", "transcribe"],
-    "providers": ["whisper-large-v3-turbo", "whisper-large-v2", "whisper-large-v3"],
-    "help": "Run Whisper model stages on a gfx1151 GPU through HIP (required for large-v2 and large-v3)"
+    "providers": ["whisper-large-v3-turbo", "whisper-large-v2", "whisper-large-v3", "breeze-asr-26"],
+    "help": "Run Whisper model stages on a gfx1151 GPU through HIP (no NPU required; mandatory for full Whisper and Breeze)"
   }, {
     "name": "--whisper-draft-model",
     "type": "path",
@@ -78,6 +85,12 @@
     "commands": ["serve asr", "transcribe"],
     "providers": ["whisper-large-v2", "whisper-large-v3"],
     "help": "Speculative verification block width: 2 or 4 (default: 4; requires --whisper-draft-model)"
+  }, {
+    "name": "--whisper-multilingual-draft",
+    "type": "boolean",
+    "commands": ["serve asr", "transcribe"],
+    "providers": ["whisper-large-v3"],
+    "help": "Use the multilingual large-v3 draft checkpoint for Mandarin and Japanese text-only clips (requires --whisper-draft-model)"
   }],
   "models": [{
     "id": "whisper-large-v3-turbo",
@@ -117,6 +130,19 @@
       "entry": ".",
       "source": {"hf": "openai/whisper-large-v3", "revision": "06f233fe06e710322aca913c1bc4249a0d71fce1"},
       "include": ["config.json", "model.safetensors", "vocab.json", "merges.txt", "added_tokens.json", "generation_config.json"]
+    }]
+  }, {
+    "id": "breeze-asr-26",
+    "provider": "breeze-asr-26",
+    "license": "apache-2.0",
+    "description": "MediaTek Breeze-ASR-26: Taigi speech to Chinese text on gfx1151 HIP",
+    "components": [{
+      "role": "weights",
+      "option": "--model",
+      "install": "required",
+      "entry": ".",
+      "source": {"hf": "MediaTek-Research/Breeze-ASR-26", "revision": "7b992682e7f5ceedd0a41ebec240f01ba469d19e"},
+      "include": ["config.json", "model.safetensors.index.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "vocab.json", "merges.txt", "added_tokens.json", "generation_config.json"]
     }]
   }],
   "targets": {"gufo_whisper_turbo": {"requires": []}}

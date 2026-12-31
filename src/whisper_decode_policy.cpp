@@ -183,9 +183,9 @@ DecodePolicy::Result DecodePolicy::Run(const Step& step, std::string_view langua
   };
 
   const bool enabled = speculation && (speculation->block == 2 || speculation->block == 4) &&
-                       (speculation->model == DraftModel::kBase
-                            ? !timed_frames && (result.language == "zh" || result.language == "ja")
-                            : result.language == "en");
+                       (speculation->model == DraftModel::kDistil
+                            ? result.language == "en"
+                            : !timed_frames && (result.language == "zh" || result.language == "ja"));
   bool prepared = false;
   std::uint32_t known = 0;
   bool has_known = false;

@@ -22,6 +22,12 @@ def main(directory):
                        ('bad_config', {**config, 'lang_to_id': {'<|en|>': 50266}})]:
         (directory / f'{file}.json').write_text(json.dumps(data), encoding='utf-8')
     (directory / 'merges.txt').write_text('#version: 0.2\nh i\n', encoding='utf-8')
+    for name, token_ids in [('tokenizer', controls), ('wrong-tokenizer', {**controls, '<|zh|>': 50259})]:
+        (directory / f'{name}.json').write_text(
+            json.dumps({'model': {'vocab': vocab}, 'added_tokens': [
+                {'content': token, 'id': token_id} for token, token_id in token_ids.items()
+            ]}), encoding='utf-8'
+        )
 
     v2 = directory / 'v2'
     v2.mkdir()

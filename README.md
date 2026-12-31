@@ -88,6 +88,17 @@ gufo transcribe "${AUDIO_FILE:?}" --model "${WHISPER_MODEL_DIR:?}" \
 
 Use the same model and backend options with `gufo serve asr` for `/v1/audio/transcriptions`. Select a backend explicitly: passing only `--model` does not select either recipe above.
 
+## Transcribe Taigi with Breeze-ASR-26
+
+Use `breeze-asr-26` on HIP to transcribe Taigi speech into Chinese text, not Taigi orthography. For a local checkpoint, download the files listed in [models.lock.json](models.lock.json) from [the pinned Breeze release](https://huggingface.co/MediaTek-Research/Breeze-ASR-26/tree/7b992682e7f5ceedd0a41ebec240f01ba469d19e). Keep the index and both official shards in the same directory; do not merge them.
+
+```sh
+gufo transcribe "${AUDIO_FILE:?}" --model "${BREEZE_MODEL_DIR:?}" \
+  --whisper-hip --language nan --format json
+```
+
+You can omit `--language`: Breeze always treats input as Taigi. The provider uses the checkpoint's `zh` decoder prefix internally and reports `nan`. Breeze uses fixed windows for recordings over 30 seconds; there are no segment timestamps or speculative drafts. The same model and HIP options work with `gufo serve asr`.
+
 ## Optional speculative decoding
 
 For a full Whisper model on HIP, choose a draft checkpoint that matches your target:
@@ -104,7 +115,15 @@ build/whisper/gufo transcribe "${AUDIO_FILE:?}" --model "${WHISPER_MODEL_DIR:?}"
   --whisper-speculative-tokens 4 --language en --whisper-timestamps --format json
 ```
 
-Omit `--whisper-draft-model` to use the target alone. Set `--whisper-speculative-tokens` to `2` or `4` to choose the verification batch width; the default is `4`. Distil supports both text-only and timestamped transcription. Gufo uses the target alone when the selected or detected language does not match the draft. With Base, timestamps or a clip requiring multiple windows also use the target alone. The same draft flags work with `gufo serve asr`. See the [large-v2 HIP measurements](docs/BENCHMARKS.md#speed-large-v2-speculative-decoding-on-hip) and the [notes on Mandarin and Taigi](docs/speculative-decoding-zh-taigi.md).
+For **Mandarin or Japanese with large-v3**, use the [two-layer multilingual v3 draft](https://huggingface.co/wilsonzheng0327/Whisper-large-v3-distil-draft/tree/257104348ea24677cf6338967592a9d6078b383b). Download `config.json`, `model.safetensors`, and `tokenizer.json` into `WHISPER_DRAFT_DIR`. The official BF16 draft shares the target encoder and does not need conversion.
+
+```sh
+gufo transcribe "${AUDIO_FILE:?}" --model "${WHISPER_MODEL_DIR:?}" \
+  --whisper-hip --whisper-draft-model "${WHISPER_DRAFT_DIR:?}" \
+  --whisper-multilingual-draft --language ja --format json
+```
+
+Omit `--whisper-draft-model` to use the target alone. Set `--whisper-speculative-tokens` to `2` or `4` to choose the verification batch width; the default is `4`. English Distil supports both text-only and timestamped transcription. Base and the multilingual v3 draft fall back to the target alone with timestamps, multiple windows, or a language other than Mandarin or Japanese. The same draft flags work with `gufo serve asr`. See the [HIP measurements](docs/BENCHMARKS.md) and the [notes on Mandarin and Taigi](docs/speculative-decoding-zh-taigi.md).
 
 ## Build the NPU design
 

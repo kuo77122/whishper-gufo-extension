@@ -187,7 +187,14 @@ void Speculative(const DecodePolicy& policy, std::uint32_t vocab) {
           120, {{2, kHi}}, 4, 12, "en", true);
   compare({kHi, kHi, kEnd}, 0, {{1, 'x'}}, 4, 8, "ja", false, DraftModel::kDistil, false);
 
-  if (vocab != kVocab) {
+  if (vocab == kVocab) {
+    const std::vector<std::uint32_t> plain{kHi, kHi, kHi, kHi, kEnd};
+    compare(plain, 0, {{1, 'x'}}, 4, 8, "", true, DraftModel::kMultilingualV3);
+    compare(plain, 0, {{1, 'x'}}, 2, 8, "zh", true, DraftModel::kMultilingualV3);
+    compare(plain, 0, {}, 4, 8, "en", false, DraftModel::kMultilingualV3, false);
+    compare({first_time + 3, kHi, first_time + 6, kEnd}, 120, {}, 4, 8, "ja",
+            false, DraftModel::kMultilingualV3, false);
+  } else {
     const std::vector<std::uint32_t> plain{kHi, kHi, kHi, kHi, kEnd};
     compare(plain, 0, {{1, 'x'}}, 4, 8, "", true, DraftModel::kBase);  // Detects Japanese.
     compare(plain, 0, {{1, 'x'}}, 2, 8, "zh", true, DraftModel::kBase);
@@ -234,6 +241,8 @@ int main(int argc, char** argv) {
     std::cout << "PASS: audio framing, silence, non-finite input, and tone\n";
     const Tokenizer tokenizer(fixture / "vocab.json", fixture / "merges.txt", kVocab);
     Text(tokenizer);
+    Require(tokenizer.MatchesTokenizerJson(fixture / "tokenizer.json"), "matching draft vocabulary was rejected");
+    Require(!tokenizer.MatchesTokenizerJson(fixture / "wrong-tokenizer.json"), "different draft token ID was accepted");
     std::cout << "PASS: byte-level BPE, UTF-8, and literal controls\n";
     Decode(DecodePolicy(tokenizer, fixture / "generation_config.json", kVocab), kVocab);
     Speculative(DecodePolicy(tokenizer, fixture / "generation_config.json", kVocab), kVocab);

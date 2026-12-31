@@ -613,6 +613,35 @@ gufo::json::Value ReadJson(const std::filesystem::path& path) {
 
 }  // namespace
 
+bool Tokenizer::MatchesTokenizerJson(const std::filesystem::path& path) const {
+  const auto root = ReadJson(path);
+  const auto* model = root.find("model");
+  const auto* vocab = model ? model->find("vocab") : nullptr;
+  const auto* added = root.find("added_tokens");
+  if (!vocab || !vocab->is_object() || !added || !added->is_array())
+    throw AssetError(path, "expected a tokenizer vocabulary and added tokens");
+  const auto largest = std::ranges::max_element(ids_, {}, [](const auto& entry) { return entry.second; });
+  std::vector<bool> seen(largest == ids_.end() ? 0 : std::size_t(largest->second) + 1);
+  std::size_t matches = 0;
+  const auto match = [&](std::string_view name, const gufo::json::Value& value) {
+    const auto id = TokenId(name);
+    if (!id || *id >= seen.size() || value.as_size() != *id) return false;
+    if (!seen[*id]) {
+      seen[*id] = true;
+      ++matches;
+    }
+    return true;
+  };
+  for (const auto& [name, value] : vocab->members())
+    if (!match(name, value)) return false;
+  for (const auto& row : added->items()) {
+    const auto* content = row.find("content");
+    const auto* id = row.find("id");
+    if (!content || !content->is_string() || !id || !match(content->str(), *id)) return false;
+  }
+  return matches == ids_.size();
+}
+
 Tokenizer::Tokenizer(const std::filesystem::path& vocab,
                      const std::filesystem::path& merges, std::size_t vocab_size) {
   if (vocab_size != 51865 && vocab_size != 51866)

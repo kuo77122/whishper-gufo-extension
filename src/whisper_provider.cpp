@@ -41,10 +41,14 @@ struct Model {
   bool hip_only;
   int width = Encoder::kWidth;
   int encoder_layers = 32;
+  bool taigi = false;
 };
 constexpr Model kTurbo{"whisper-large-v3-turbo", Encoder::kMelBins, 4, Decoder::kVocab, false};
 constexpr Model kLargeV2{"whisper-large-v2", 80, 32, 51865, true};
 constexpr Model kLargeV3{"whisper-large-v3", Encoder::kMelBins, 32, Decoder::kVocab, true};
+constexpr Model kBreeze{"breeze-asr-26", 80, 32, 51865, true, Encoder::kWidth, 32, true};
+constexpr auto kWeightsIndex = "model.safetensors.index.json";
+
 #ifdef ENGINE_ENABLE_HIP
 constexpr Model kDistilV2{"distil-large-v2", kLargeV2.mel_bins, 2, kLargeV2.vocab_size, true};
 constexpr Model kDistilV3{"distil-large-v3", kLargeV3.mel_bins, 2, kLargeV3.vocab_size, true};
@@ -61,7 +65,11 @@ double Ms(Clock::time_point start) {
 template <const Model& model>
 bool Probe(std::string_view root) {
   try {
-    std::ifstream file(fs::path(root) / "config.json", std::ios::binary);
+    const fs::path dir(root);
+    if constexpr (model.taigi || &model == &kLargeV2) {
+      if (fs::is_regular_file(dir / kWeightsIndex) != model.taigi) return false;
+    }
+    std::ifstream file(dir / "config.json", std::ios::binary);
     if (!file) return false;
     const std::string text{std::istreambuf_iterator<char>(file), {}};
     const auto config = gufo::json::parse(text);
@@ -87,8 +95,8 @@ template <const Model& model>
 void CheckModel(const fs::path& root) {
   if (!Probe<model>(root.string()))
     throw std::runtime_error(std::string("this provider requires ") + model.id);
-  for (const auto* name : {"model.safetensors", "vocab.json", "merges.txt", "added_tokens.json",
-                           "generation_config.json"})
+  for (const auto* name : {model.taigi ? kWeightsIndex : "model.safetensors",
+                          "vocab.json", "merges.txt", "added_tokens.json", "generation_config.json"})
     if (!fs::is_regular_file(root / name)) throw std::runtime_error("missing " + (root / name).string());
 }
 
@@ -169,8 +177,9 @@ class Runner final : public ext::AsrRunner {
   Runner(const Model& model, const fs::path& root, const fs::path& npu, bool timestamps, bool cpu_attention,
          bool cpu_decoder, bool hip_decoder, bool pure_hip, EncoderAttention attention,
          const fs::path& short_designs, [[maybe_unused]] const fs::path& draft_model,
-         [[maybe_unused]] std::size_t speculative_tokens)
-      : model_(model), timestamps_(timestamps), weights_(root / "model.safetensors"),
+         [[maybe_unused]] std::size_t speculative_tokens, [[maybe_unused]] bool multilingual_draft)
+      : model_(model), timestamps_(timestamps),
+        weights_(root / (model.taigi ? kWeightsIndex : "model.safetensors")),
         tokenizer_(root / "vocab.json", root / "merges.txt", model.vocab_size),
         policy_(tokenizer_, root / "generation_config.json", model.vocab_size) {
 #ifdef ENGINE_ENABLE_HIP
@@ -179,7 +188,7 @@ class Runner final : public ext::AsrRunner {
         if (&model == &kLargeV3) {
           if (!Probe<kDistilV3>(draft_model.string()))
             throw std::invalid_argument("whisper-large-v3 requires a compatible distil-large-v3 draft");
-          draft_ = DraftModel::kDistil;
+          draft_ = multilingual_draft ? DraftModel::kMultilingualV3 : DraftModel::kDistil;
         } else if (Probe<kBase>(draft_model.string())) {
           draft_ = DraftModel::kBase;
         } else if (Probe<kDistilV2>(draft_model.string())) {
@@ -187,8 +196,11 @@ class Runner final : public ext::AsrRunner {
         } else {
           throw std::invalid_argument("whisper-large-v2 requires multilingual whisper-base or distil-large-v2");
         }
-        const Tokenizer draft_tokenizer(draft_model / "vocab.json", draft_model / "merges.txt", model.vocab_size);
-        if (!tokenizer_.HasSameVocabulary(draft_tokenizer))
+        const bool same_tokens = multilingual_draft
+            ? tokenizer_.MatchesTokenizerJson(draft_model / "tokenizer.json")
+            : tokenizer_.HasSameVocabulary(
+                  Tokenizer(draft_model / "vocab.json", draft_model / "merges.txt", model.vocab_size));
+        if (!same_tokens)
           throw std::invalid_argument("Whisper draft and target must have identical token IDs");
       }
       hip_ = std::make_unique<HipDecoder>(weights_, model.mel_bins, model.decoder_layers, model.vocab_size);
@@ -246,15 +258,18 @@ class Runner final : public ext::AsrRunner {
     }
 
     try {
+      const auto language = request.language.value_or("");
+      if (model_.taigi && !language.empty() && language != "nan" && language != "zh")
+        throw std::invalid_argument("breeze-asr-26 accepts Taigi (nan)");
       // Digital silence contains no speech to infer and can trigger a
       // spurious stock phrase in greedy decode. Do not threshold quiet audio.
       if (std::ranges::all_of(samples, [](float sample) { return sample == 0.0f; })) {
         if (cancelled()) return fail("Whisper transcription cancelled");
-        if (request.language && !request.language->empty() && !policy_.HasLanguage(*request.language)) {
+        if (!model_.taigi && !language.empty() && !policy_.HasLanguage(language)) {
           result->invalid_request = true;
           return fail("unsupported Whisper language");
         }
-        result->language = request.language.value_or("");
+        result->language = model_.taigi ? "nan" : language;
         result->timings.total_ms = Ms(start);
         return true;
       }
@@ -279,14 +294,14 @@ class Runner final : public ext::AsrRunner {
       }
       result->timings.feature_extraction_ms = Ms(phase);
       result->mel_frames = mel.frames;
-      result->language = request.language.value_or("");
+      result->language = model_.taigi ? "nan" : language;
       // Do not change long-audio window boundaries or decode the tail with a second model shape.
       const bool short_window = npu_ && npu_->short_cascade && mel.frames <= Encoder::kShortFrames;
       const auto frames = short_window ? Encoder::kShortFrames : Encoder::kFrames;
       std::vector<float> window(std::size_t(frames) * model_.mel_bins);
-      // Long recordings need model timestamp tokens to place the next
-      // window even when the caller only asked for the transcript.
-      const bool timed_decode = timestamps_ || mel.frames > Encoder::kFrames;
+      // Ordinary Whisper uses timestamps to place the next window. Breeze
+      // does not emit reliable segment ends, so it uses fixed text-only windows.
+      const bool timed_decode = !model_.taigi && (timestamps_ || mel.frames > Encoder::kFrames);
       bool used_speculation = false;
       std::optional<DecodePolicy::Speculation> speculation;
 #ifdef ENGINE_ENABLE_HIP
@@ -326,12 +341,12 @@ class Runner final : public ext::AsrRunner {
         else
 #endif
           npu_->decoder.Prepare(encoded);
-        auto decoded = policy_.Run(step, result->language, request.context,
+        auto decoded = policy_.Run(step, model_.taigi ? std::string_view("zh") : result->language, request.context,
                                    request.max_new_tokens, timed_decode ? rows : 0, cancelled,
                                    speculation ? &*speculation : nullptr);
         used_speculation |= decoded.speculative_batches != 0;
         result->timings.text_decoder_ms += Ms(phase);
-        result->language = decoded.language;
+        if (!model_.taigi) result->language = decoded.language;
         if (!decoded.text.empty() && !result->text.empty() && decoded.text.front() != ' ' &&
             result->text.back() != ' ')
           result->text += ' ';
@@ -437,6 +452,9 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
       throw std::invalid_argument(std::string(model.id) + " requires --whisper-hip");
     const auto* draft = ext::FindOption<std::string>(options.provider_options, "--whisper-draft-model");
     const auto* block = ext::FindOption<std::int64_t>(options.provider_options, "--whisper-speculative-tokens");
+    const auto* multilingual = ext::FindOption<bool>(options.provider_options, "--whisper-multilingual-draft");
+    if (multilingual && *multilingual && (&model != &kLargeV3 || !draft))
+      throw std::invalid_argument("--whisper-multilingual-draft requires large-v3 and --whisper-draft-model");
     if (draft && ((&model != &kLargeV2 && &model != &kLargeV3) || !pure_hip || draft->empty()))
       throw std::invalid_argument("--whisper-draft-model requires a draft directory and large-v2 or large-v3 on HIP");
     if (block && !draft)
@@ -509,9 +527,12 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
         require("self_attention_" + std::to_string(i) + ".insts");
     }
     const auto* timestamps = ext::FindOption<bool>(options.provider_options, "--whisper-timestamps");
+    if (model.taigi && timestamps && *timestamps)
+      throw std::invalid_argument("breeze-asr-26 supports text-only transcription");
     return std::make_unique<Runner>(model, root, dir, timestamps && *timestamps, cpu_attention, cpu_decoder,
                                     hip_decoder, pure_hip, attention, short_designs,
-                                    draft ? fs::path(*draft) : fs::path{}, block ? static_cast<std::size_t>(*block) : 4);
+                                    draft ? fs::path(*draft) : fs::path{},
+                                    block ? static_cast<std::size_t>(*block) : 4, multilingual && *multilingual);
   } catch (const std::exception& e) {
     if (error) *error = e.what();
     return nullptr;
@@ -542,6 +563,11 @@ void whisper_large_v2_provider_register(gufo::ext::Registry& registry) {
 void whisper_large_v3_provider_register(gufo::ext::Registry& registry) {
   registry.AddProvider(gufo::ext::generated::extension_whisper_turbo::kProvider_whisper_large_v3);
   RegisterAsr<whisper_turbo::kLargeV3>(registry);
+}
+
+void breeze_asr_26_provider_register(gufo::ext::Registry& registry) {
+  registry.AddProvider(gufo::ext::generated::extension_whisper_turbo::kProvider_breeze_asr_26);
+  RegisterAsr<whisper_turbo::kBreeze>(registry);
 }
 
 void whisper_turbo_register(gufo::ext::Registry&) {}

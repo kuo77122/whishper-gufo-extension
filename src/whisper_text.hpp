@@ -32,6 +32,7 @@ class Tokenizer {
 
   // A decoder-only draft consumes and proposes target token IDs, not text.
   [[nodiscard]] bool HasSameVocabulary(const Tokenizer& other) const { return ids_ == other.ids_; }
+  [[nodiscard]] bool MatchesTokenizerJson(const std::filesystem::path& path) const;
 
  private:
   struct StringHash {

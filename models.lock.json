@@ -45,6 +45,23 @@
           {"path": "generation_config.json", "size": 3903, "sha256": "fbdfa70135de9b1d31553393f14e80aaeb1936ea36576b2ba864055943c09d23"}
         ]
       }
+    },
+    "breeze-asr-26": {
+      "weights": {
+        "source": {"hf": "MediaTek-Research/Breeze-ASR-26", "revision": "7b992682e7f5ceedd0a41ebec240f01ba469d19e"},
+        "include": ["config.json", "model.safetensors.index.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "vocab.json", "merges.txt", "added_tokens.json", "generation_config.json"],
+        "exclude": [],
+        "files": [
+          {"path": "config.json", "size": 1379, "sha256": "a09eba19e94cc98b5f21525169741eae3ec185ce87fe19e0a2cead149e87b9ab"},
+          {"path": "model.safetensors.index.json", "size": 111598, "sha256": "556ac171889470ee4de884153fcd535cba7809bb05122c75e4c5bbb19646ea66"},
+          {"path": "model-00001-of-00002.safetensors", "size": 4992706480, "sha256": "78e177c9a5228eed20f1f33485f8288bda5308a077fa7758281088c2a3100535"},
+          {"path": "model-00002-of-00002.safetensors", "size": 1180663192, "sha256": "9c1f45081c3a2a606a1dc75e02653770956279d2942015587cf4880879952a7e"},
+          {"path": "vocab.json", "size": 1036584, "sha256": "50d6a919f0a0601d56a04eb583c780d18553aa388254ba3158eb6a00f13e2c1a"},
+          {"path": "merges.txt", "size": 493869, "sha256": "2df2990a395e35e8dfbc7511e08c12d56018d8d04691e0133e5d63b21e154dc6"},
+          {"path": "added_tokens.json", "size": 34604, "sha256": "9715fd2243b6f06a5858b5e32950d2853f73dd5bc201aafcf76f5082a2d8acd1"},
+          {"path": "generation_config.json", "size": 4289, "sha256": "7847d293b436a6d190000b643e653a9f5527cae162988253103436fda9004d3e"}
+        ]
+      }
     }
   }
 }

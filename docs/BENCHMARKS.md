@@ -187,3 +187,26 @@ Gufo v0.45.0 ran the [pinned Turbo target](https://huggingface.co/openai/whisper
 | Mandarin 1843 | 8.64 s | 231.4 | 268.8 | 320.4 | 401.4 | 389.4 |
 
 Shared ×2 was the fastest draft configuration, but still took 12–22% longer than greedy. At ×4, the shared encoder yielded 101 accepted guesses out of 378; the independent encoder improved that to 166 out of 184, but its added cost outweighed the extra matches. The Japanese smoke checks also confirmed automatic language detection and exact greedy fallback with timestamps enabled.
+
+## 0.2.0 candidate: multilingual large-v3 and Breeze on HIP
+
+The two-layer multilingual draft cut warm HTTP latency on all four Mandarin and Japanese clips. Breeze processed the 21.43-second Taigi clip in 617.0 ms (34.7× real time). Use Breeze for Taigi-to-Chinese transcription, not as a speed upgrade over generic `large-v2`.
+
+Gufo v0.45.0 served the 0.2.0 candidate module on Radeon 8060S. Each cell is the median of six timed requests across two sweeps, with one warmup per fixture and server in each sweep. Timing includes loopback HTTP and excludes model loading. The tested paths used text-only decoding except for the timestamped Turbo control (199.9 ms on the 10-second English Gufo fixture).
+
+| FLEURS test clip | Audio | large-v3 greedy | SD ×2 | SD ×4 | ×4 speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Japanese 1743 | 22.62 s | 1,223.0 ms | 926.0 ms | 750.0 ms | 1.63× |
+| Japanese 1754 | 10.74 s | 559.4 ms | 466.4 ms | 414.2 ms | 1.35× |
+| Mandarin 1779 | 15.16 s | 550.2 ms | 455.5 ms | 414.5 ms | 1.33× |
+| Mandarin 1843 | 8.64 s | 625.6 ms | 508.3 ms | 434.1 ms | 1.44× |
+
+| Taigi test clip | Audio | large-v2 | Breeze-ASR-26 |
+| --- | ---: | ---: | ---: |
+| `test-000000010` | 4.36 s | 249.1 ms | 230.6 ms |
+| `test-000000026` | 4.43 s | 314.5 ms | 351.7 ms |
+| `test-000000067` | 5.94 s | 324.3 ms | 295.6 ms |
+| `test-000000097` | 5.51 s | 315.0 ms | 314.5 ms |
+| Four clips concatenated | 21.43 s | 522.2 ms | 617.0 ms |
+
+Both draft widths preserved the exact greedy token sequence in the native checks and returned the same text over HTTP. Breeze used the official index and two shards, reported `nan`, and matched the earlier merged-weight result on the joined sample. The Taigi times compare latency, not recognition accuracy; the models return different text. See the [Taigi fixture details](speculative-decoding-zh-taigi.md) and the [HIP HTTP benchmark runner](../bench/hip_release_asr.py).
