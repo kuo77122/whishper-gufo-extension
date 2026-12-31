@@ -149,7 +149,7 @@ void Speculative(const DecodePolicy& policy, std::uint32_t vocab) {
   const auto compare = [&](std::vector<std::uint32_t> sequence, std::size_t timed_frames,
                            std::vector<std::pair<std::size_t, std::uint32_t>> mistakes,
                            std::size_t block, std::size_t limit, std::string_view language,
-                           bool expect_rewind, DraftModel draft = DraftModel::kDistilLargeV2,
+                           bool expect_rewind, DraftModel draft = DraftModel::kDistil,
                            bool expect_speculation = true) {
     const auto prefix = timed_frames ? std::size_t(5) : std::size_t(6);
     SpecScript baseline{.vocab = vocab, .prefix = prefix, .sequence = sequence};
@@ -185,7 +185,7 @@ void Speculative(const DecodePolicy& policy, std::uint32_t vocab) {
   compare({kHi, kHi, kHi, kHi, kHi, kEnd}, 0, {}, 2, 5, "en", false);
   compare({first_time + 3, kHi, first_time + 6, first_time + 6, kHi, kEnd},
           120, {{2, kHi}}, 4, 12, "en", true);
-  compare({kHi, kHi, kEnd}, 0, {{1, 'x'}}, 4, 8, "ja", false, DraftModel::kDistilLargeV2, false);
+  compare({kHi, kHi, kEnd}, 0, {{1, 'x'}}, 4, 8, "ja", false, DraftModel::kDistil, false);
 
   if (vocab != kVocab) {
     const std::vector<std::uint32_t> plain{kHi, kHi, kHi, kHi, kEnd};

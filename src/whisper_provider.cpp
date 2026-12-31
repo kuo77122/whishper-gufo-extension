@@ -44,8 +44,10 @@ struct Model {
 };
 constexpr Model kTurbo{"whisper-large-v3-turbo", Encoder::kMelBins, 4, Decoder::kVocab, false};
 constexpr Model kLargeV2{"whisper-large-v2", 80, 32, 51865, true};
+constexpr Model kLargeV3{"whisper-large-v3", Encoder::kMelBins, 32, Decoder::kVocab, true};
 #ifdef ENGINE_ENABLE_HIP
 constexpr Model kDistilV2{"distil-large-v2", kLargeV2.mel_bins, 2, kLargeV2.vocab_size, true};
+constexpr Model kDistilV3{"distil-large-v3", kLargeV3.mel_bins, 2, kLargeV3.vocab_size, true};
 constexpr Model kBase{"whisper-base", kLargeV2.mel_bins, 6, kLargeV2.vocab_size, true, 512, 6};
 #endif
 constexpr std::uint32_t kRate = 16000;
@@ -174,12 +176,17 @@ class Runner final : public ext::AsrRunner {
 #ifdef ENGINE_ENABLE_HIP
     if (pure_hip) {
       if (!draft_model.empty()) {
-        if (Probe<kBase>(draft_model.string()))
+        if (&model == &kLargeV3) {
+          if (!Probe<kDistilV3>(draft_model.string()))
+            throw std::invalid_argument("whisper-large-v3 requires a compatible distil-large-v3 draft");
+          draft_ = DraftModel::kDistil;
+        } else if (Probe<kBase>(draft_model.string())) {
           draft_ = DraftModel::kBase;
-        else if (Probe<kDistilV2>(draft_model.string()))
-          draft_ = DraftModel::kDistilLargeV2;
-        else
-          throw std::invalid_argument("--whisper-draft-model requires multilingual whisper-base or distil-large-v2");
+        } else if (Probe<kDistilV2>(draft_model.string())) {
+          draft_ = DraftModel::kDistil;
+        } else {
+          throw std::invalid_argument("whisper-large-v2 requires multilingual whisper-base or distil-large-v2");
+        }
         const Tokenizer draft_tokenizer(draft_model / "vocab.json", draft_model / "merges.txt", model.vocab_size);
         if (!tokenizer_.HasSameVocabulary(draft_tokenizer))
           throw std::invalid_argument("Whisper draft and target must have identical token IDs");
@@ -427,11 +434,11 @@ std::unique_ptr<ext::AsrRunner> Create(const ext::AsrRunnerOptions& options, std
     const auto* pure_hip_option = ext::FindOption<bool>(options.provider_options, "--whisper-hip");
     const bool pure_hip = pure_hip_option && *pure_hip_option;
     if (model.hip_only && !pure_hip)
-      throw std::invalid_argument("whisper-large-v2 requires --whisper-hip");
+      throw std::invalid_argument(std::string(model.id) + " requires --whisper-hip");
     const auto* draft = ext::FindOption<std::string>(options.provider_options, "--whisper-draft-model");
     const auto* block = ext::FindOption<std::int64_t>(options.provider_options, "--whisper-speculative-tokens");
-    if (draft && (&model != &kLargeV2 || !pure_hip || draft->empty()))
-      throw std::invalid_argument("--whisper-draft-model requires a draft directory and large-v2 --whisper-hip");
+    if (draft && ((&model != &kLargeV2 && &model != &kLargeV3) || !pure_hip || draft->empty()))
+      throw std::invalid_argument("--whisper-draft-model requires a draft directory and large-v2 or large-v3 on HIP");
     if (block && !draft)
       throw std::invalid_argument("--whisper-speculative-tokens requires --whisper-draft-model");
     if (block && *block != 2 && *block != 4)
@@ -530,6 +537,11 @@ void whisper_turbo_provider_register(gufo::ext::Registry& registry) {
 void whisper_large_v2_provider_register(gufo::ext::Registry& registry) {
   registry.AddProvider(gufo::ext::generated::extension_whisper_turbo::kProvider_whisper_large_v2);
   RegisterAsr<whisper_turbo::kLargeV2>(registry);
+}
+
+void whisper_large_v3_provider_register(gufo::ext::Registry& registry) {
+  registry.AddProvider(gufo::ext::generated::extension_whisper_turbo::kProvider_whisper_large_v3);
+  RegisterAsr<whisper_turbo::kLargeV3>(registry);
 }
 
 void whisper_turbo_register(gufo::ext::Registry&) {}

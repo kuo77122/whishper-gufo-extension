@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "whisper_turbo",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "api_version": ">= 0.3.138, < 0.3.139",
   "entry": "whisper_turbo_register",
   "registration_target": "gufo_whisper_turbo",
@@ -22,6 +22,13 @@
     "model_ids": ["whisper-large-v2"],
     "target": "gufo_whisper_turbo",
     "entry": "whisper_large_v2_provider_register"
+  }, {
+    "id": "whisper-large-v3",
+    "capability": "speech_recognition",
+    "keys": ["safetensors:whisper_large_v3"],
+    "model_ids": ["whisper-large-v3"],
+    "target": "gufo_whisper_turbo",
+    "entry": "whisper_large_v3_provider_register"
   }],
   "options": [{
     "name": "--whisper-npu-designs",
@@ -45,7 +52,7 @@
     "name": "--whisper-timestamps",
     "type": "boolean",
     "commands": ["serve asr", "transcribe"],
-    "providers": ["whisper-large-v3-turbo", "whisper-large-v2"],
+    "providers": ["whisper-large-v3-turbo", "whisper-large-v2", "whisper-large-v3"],
     "help": "Generate model-native segment timestamps (default: text only)"
   }, {
     "name": "--whisper-cpu-attention",
@@ -69,19 +76,19 @@
     "name": "--whisper-hip",
     "type": "boolean",
     "commands": ["serve asr", "transcribe"],
-    "providers": ["whisper-large-v3-turbo", "whisper-large-v2"],
-    "help": "Run Whisper model stages on a gfx1151 GPU through HIP (required for large-v2; no NPU required)"
+    "providers": ["whisper-large-v3-turbo", "whisper-large-v2", "whisper-large-v3"],
+    "help": "Run Whisper model stages on a gfx1151 GPU through HIP (required for large-v2 and large-v3)"
   }, {
     "name": "--whisper-draft-model",
     "type": "path",
     "commands": ["serve asr", "transcribe"],
-    "providers": ["whisper-large-v2"],
-    "help": "HIP speculative decoding: distil-large-v2 for English, or multilingual whisper-base for Mandarin/Japanese text-only clips"
+    "providers": ["whisper-large-v2", "whisper-large-v3"],
+    "help": "HIP draft directory: matching distil-large-v2 or distil-large-v3 for English; multilingual whisper-base for large-v2 Mandarin/Japanese text-only clips"
   }, {
     "name": "--whisper-speculative-tokens",
     "type": "integer",
     "commands": ["serve asr", "transcribe"],
-    "providers": ["whisper-large-v2"],
+    "providers": ["whisper-large-v2", "whisper-large-v3"],
     "help": "Speculative verification block width: 2 or 4 (default: 4; requires --whisper-draft-model)"
   }],
   "models": [{
@@ -108,6 +115,19 @@
       "install": "required",
       "entry": ".",
       "source": {"hf": "openai/whisper-large-v2", "revision": "ae4642769ce2ad8fc292556ccea8e901f1530655"},
+      "include": ["config.json", "model.safetensors", "vocab.json", "merges.txt", "added_tokens.json", "generation_config.json"]
+    }]
+  }, {
+    "id": "whisper-large-v3",
+    "provider": "whisper-large-v3",
+    "license": "apache-2.0",
+    "description": "OpenAI Whisper large-v3 for AMD Strix Halo: gfx1151 HIP only",
+    "components": [{
+      "role": "weights",
+      "option": "--model",
+      "install": "required",
+      "entry": ".",
+      "source": {"hf": "openai/whisper-large-v3", "revision": "06f233fe06e710322aca913c1bc4249a0d71fce1"},
       "include": ["config.json", "model.safetensors", "vocab.json", "merges.txt", "added_tokens.json", "generation_config.json"]
     }]
   }],

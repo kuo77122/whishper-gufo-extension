@@ -346,7 +346,7 @@ void HipDecoder::EnableSpeculation(DraftModel model, const std::filesystem::path
   if (block != 2 && block != 4)
     throw std::invalid_argument("Whisper verifier block must be 2 or 4");
   if (!d.resident || d.gpu.layers.size() != 32)
-    throw std::logic_error("Whisper verifier requires the full HIP large-v2 decoder");
+    throw std::logic_error("Whisper verifier requires a 32-layer HIP decoder");
   if (d.verifier) throw std::logic_error("Whisper speculation is already enabled");
   auto verifier = std::make_unique<BatchVerifier>(d.gpu, block);
   const auto vocab = static_cast<int>(d.logits.size());

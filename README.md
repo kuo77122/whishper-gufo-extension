@@ -4,7 +4,7 @@
 
 **Transcribe audio on AMD Strix Halo with NPU + CPU or HIP**
 
-Run OpenAI Whisper large-v3-turbo or large-v2 with the Gufo CLI or its OpenAI-compatible transcription endpoint. Large-v2 runs on HIP only.
+Run OpenAI Whisper large-v3-turbo, large-v2, or large-v3 with the Gufo CLI or its OpenAI-compatible transcription endpoint. The full large-v2 and large-v3 models run on HIP only.
 
 </div>
 
@@ -69,7 +69,7 @@ build/whisper/gufo transcribe "${AUDIO_FILE:?}" --model "${WHISPER_MODEL_DIR:?}"
   --whisper-hip --whisper-timestamps --format json
 ```
 
-For `whisper-large-v2`, download its six files listed in [models.lock.json](models.lock.json) from the [pinned large-v2 checkpoint](https://huggingface.co/openai/whisper-large-v2/tree/ae4642769ce2ad8fc292556ccea8e901f1530655) (6.2 GB). Point `WHISPER_MODEL_DIR` there and run the same HIP command. Large-v2 requires `--whisper-hip` and does not use NPU designs.
+For the full `whisper-large-v2` or `whisper-large-v3`, download the six files listed in [models.lock.json](models.lock.json) from the [pinned large-v2 checkpoint](https://huggingface.co/openai/whisper-large-v2/tree/ae4642769ce2ad8fc292556ccea8e901f1530655) (6.2 GB) or the [pinned large-v3 checkpoint](https://huggingface.co/openai/whisper-large-v3/tree/06f233fe06e710322aca913c1bc4249a0d71fce1) (3.1 GB). Point `WHISPER_MODEL_DIR` there and run the same HIP command. Both full models require `--whisper-hip` and do not use NPU designs.
 
 **NPU + CPU, large-v3-turbo only (leaves the iGPU available):** Set `WHISPER_CASCADE_DIR` to the directory built below.
 
@@ -83,20 +83,21 @@ Use the same model and backend options with `gufo serve asr` for `/v1/audio/tran
 
 ## Optional speculative decoding
 
-For `whisper-large-v2` on HIP, choose a draft checkpoint:
+For a full Whisper model on HIP, choose a draft checkpoint that matches your target:
 
-- **English:** [distil-large-v2](https://huggingface.co/distil-whisper/distil-large-v2/tree/d40498c230e09709e98baad30dc0a6de44c67400) (1.5 GB). Supports text-only and timestamped transcription.
-- **Mandarin or Japanese:** [multilingual whisper-base](https://huggingface.co/openai/whisper-base/tree/e37978b90ca9030d5170a5c07aadb050351a65bb) (290 MB). Supports text-only clips up to 30 seconds. Do not use `whisper-base.en`.
+- **English with large-v2:** [distil-large-v2](https://huggingface.co/distil-whisper/distil-large-v2/tree/d40498c230e09709e98baad30dc0a6de44c67400) (1.5 GB).
+- **English with large-v3:** [distil-large-v3](https://huggingface.co/distil-whisper/distil-large-v3/tree/8d451f7dd78e428d06b6b2f4ee2b2b43f24932f5) (1.5 GB).
+- **Mandarin or Japanese with large-v2:** [multilingual whisper-base](https://huggingface.co/openai/whisper-base/tree/e37978b90ca9030d5170a5c07aadb050351a65bb) (290 MB). Supports text-only clips up to 30 seconds. Do not use `whisper-base.en`.
 
-Set `WHISPER_DRAFT_DIR` to a directory containing `config.json`, `model.safetensors`, `vocab.json`, `merges.txt`, and `added_tokens.json` from that checkpoint. Keep `WHISPER_MODEL_DIR` pointed at the full large-v2 checkpoint. For example, run Japanese transcription with multilingual Base:
+Set `WHISPER_DRAFT_DIR` to a directory containing `config.json`, `model.safetensors`, `vocab.json`, `merges.txt`, and `added_tokens.json` from that checkpoint. Keep `WHISPER_MODEL_DIR` pointed at the corresponding full model. For example, run English transcription with large-v3 and distil-large-v3:
 
 ```sh
 build/whisper/gufo transcribe "${AUDIO_FILE:?}" --model "${WHISPER_MODEL_DIR:?}" \
   --whisper-hip --whisper-draft-model "${WHISPER_DRAFT_DIR:?}" \
-  --whisper-speculative-tokens 4 --language ja --format json
+  --whisper-speculative-tokens 4 --language en --whisper-timestamps --format json
 ```
 
-Omit `--whisper-draft-model` to use large-v2 alone. Set `--whisper-speculative-tokens` to `2` or `4` to choose the verification batch width; the default is `4`. Gufo uses large-v2 alone when the selected or detected language does not match the draft. With Base, `--whisper-timestamps` or a clip requiring multiple windows also uses large-v2 alone. The same draft flags work with `gufo serve asr`. See the [HIP speculative decoding measurements](docs/BENCHMARKS.md#speed-large-v2-speculative-decoding-on-hip) and the [notes on Mandarin and Taigi](docs/speculative-decoding-zh-taigi.md).
+Omit `--whisper-draft-model` to use the target alone. Set `--whisper-speculative-tokens` to `2` or `4` to choose the verification batch width; the default is `4`. Distil supports both text-only and timestamped transcription. Gufo uses the target alone when the selected or detected language does not match the draft. With Base, timestamps or a clip requiring multiple windows also use the target alone. The same draft flags work with `gufo serve asr`. See the [large-v2 HIP measurements](docs/BENCHMARKS.md#speed-large-v2-speculative-decoding-on-hip) and the [notes on Mandarin and Taigi](docs/speculative-decoding-zh-taigi.md).
 
 ## Build the NPU design
 

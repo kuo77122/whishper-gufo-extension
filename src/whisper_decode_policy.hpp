@@ -11,7 +11,7 @@
 
 namespace whisper_turbo {
 class Tokenizer;
-enum class DraftModel { kDistilLargeV2, kBase };
+enum class DraftModel { kDistil, kBase };
 
 class DecodePolicy {
  public:
